@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import LessonDocView from '../organisms/LessonDocView';
-import { curriculumAPI, lessonAPI, voiceAPI, API_BASE_URL } from '../../services/api';
+import ClassroomPanel from '../organisms/ClassroomPanel';
+import StudyMaterials from '../organisms/StudyMaterials';
+import { curriculumAPI, lessonAPI, studyAPI, voiceAPI } from '../../services/api';
 import { speechService } from '../../services/speech';
 import { RealtimeClassroom } from '../../services/realtimeClassroom';
 import { getLevelLabel } from '../../utils/levels';
@@ -12,9 +14,14 @@ import {
   shouldAcknowledgeTeacherDelivery,
   isCurrentAuthoritativeResponse,
   parseRealtimeToolArguments,
+  continuationInstruction,
+  looksLikeLearnerQuestion,
+  ACADEMIC_PHASE_LIST,
+  TEACHER_DELIVERY_PHASE_LIST,
 } from '../../utils/realtimeProgression';
 import { deferRealtimeCompletion, drainRealtimeCompletion } from '../../utils/realtimeCompletionQueue';
 import { RealtimeRequestLedger } from '../../utils/realtimeRequestLedger';
+import { formatClock, timerProgress } from '../../utils/lessonTimer';
 import BrandLogo from '../molecules/BrandLogo';
 
 const realtimeTraceEnabled = () => {
@@ -23,6 +30,14 @@ const realtimeTraceEnabled = () => {
 const traceRealtimeAuthority = (event, details = {}) => {
   if (realtimeTraceEnabled()) console.info('[HWE Authority]', { event, ...details });
 };
+
+const MIC_MODES = ['auto', 'noisy', 'tap'];
+const savedMicMode = () => {
+  try { return MIC_MODES.find((mode) => mode === localStorage.getItem('hwe.micMode')) || 'auto'; } catch (_) { return 'auto'; }
+};
+const MIC_BLOCKED = /not-allowed|service-not-allowed|audio-capture|NotAllowedError|NotFoundError|not supported/i;
+const HEARTBEAT_SECONDS = 15;
+const LEARNER_SILENCE_MS = 12000;
 
 export default function LessonPlayerScreen({
   lessonId = 1,
@@ -40,6 +55,17 @@ export default function LessonPlayerScreen({
   const [hasStartedVoice, setHasStartedVoice] = useState(false);
   const [practiceReady, setPracticeReady] = useState(false);
   const [conversationMessages, setConversationMessages] = useState([]);
+  const [caption, setCaption] = useState('');
+  const [chatError, setChatError] = useState('');
+  const [textOnly, setTextOnly] = useState(false);
+  const [userPaused, setUserPaused] = useState(false);
+  const [awaitingContinue, setAwaitingContinue] = useState(false);
+  const [micMode, setMicMode] = useState(savedMicMode);
+  const [talking, setTalking] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [targetSeconds, setTargetSeconds] = useState(0);
+  const [mobileTab, setMobileTab] = useState('chat');
+  const [loadError, setLoadError] = useState('');
 
   // In-memory conversation history (NO UI transcripts rendered to the student)
   const historyRef = useRef([]);
@@ -74,6 +100,16 @@ export default function LessonPlayerScreen({
   const realtimePhaseInstructionRef = useRef('');
   const realtimeRequestedTurnRef = useRef(new RealtimeRequestLedger());
   const transcriptHandlerRef = useRef(null);
+  const textOnlyRef = useRef(false);
+  const micBlockedRef = useRef(false);
+  const micModeRef = useRef(micMode);
+  const talkingRef = useRef(false);
+  const partialSpeechRef = useRef('');
+  const interruptedSpeechRef = useRef('');
+  const learnerSilenceTimerRef = useRef(null);
+  const reaskCountRef = useRef(0);
+  const unsentSecondsRef = useRef(0);
+  const startingRef = useRef(false);
 
   const studentName = child?.name || 'Student';
   const eduSys = child?.education_system || 'UK';
@@ -132,14 +168,31 @@ export default function LessonPlayerScreen({
   }, []);
 
   // Step 2 & 6: Automated Hands-Free Voice Listener Loop with 1.8s Speech Pause Buffer (VAD Debounce)
+  // The class carries on without a microphone: Ms Ade still speaks, the learner types.
+  const reportBlockedMic = () => {
+    micBlockedRef.current = true;
+    if (!isMountedRef.current) return;
+    setMicActive(false);
+    setChatError('We cannot hear you because the microphone is off or blocked. You can type your answers here instead.');
+    if (voiceStatusRef.current !== 'speaking') updateVoiceStatus('ready');
+  };
+
   const startContinuousListening = useCallback((initialTranscript = '') => {
     if (!isMountedRef.current || isVoicePausedRef.current || isProcessingRef.current) {
       return;
     }
 
+    if (textOnlyRef.current || (micBlockedRef.current && !realtimeRef.current?.connected)) {
+      updateVoiceStatus('ready');
+      return;
+    }
     if (realtimeRef.current?.connected) {
       updateVoiceStatus('listening');
       setMicActive(true);
+      return;
+    }
+    if (micModeRef.current === 'tap' && !talkingRef.current) {
+      updateVoiceStatus('ready');
       return;
     }
 
@@ -193,7 +246,12 @@ export default function LessonPlayerScreen({
         }
       },
       onError: (err) => {
-        if (!isMountedRef.current || isVoicePausedRef.current || isProcessingRef.current) return;
+        if (!isMountedRef.current || isVoicePausedRef.current) return;
+        if (MIC_BLOCKED.test(String(err?.name || err))) {
+          reportBlockedMic();
+          return;
+        }
+        if (isProcessingRef.current) return;
         // If silence / no-speech and no pending transcript, smoothly restart listening loop
         if ((err === 'no-speech' || err === 'network') && !silenceTimerRef.current) {
           if (err === 'network') updateVoiceStatus('reconnecting');
@@ -228,6 +286,8 @@ export default function LessonPlayerScreen({
   const startBargeInListening = useCallback(() => {
     if (!isMountedRef.current || isVoicePausedRef.current || bargeInTriggeredRef.current) return;
     if (realtimeRef.current?.connected) return;
+    // Outside a quiet room the microphone stays closed while Ms Ade speaks.
+    if (micModeRef.current !== 'auto' || micBlockedRef.current) return;
 
     speechService.startListening({
       continuous: true,
@@ -272,9 +332,10 @@ export default function LessonPlayerScreen({
         if (bargeCandidateTimerRef.current) clearTimeout(bargeCandidateTimerRef.current);
         bargeCandidateTimerRef.current = setTimeout(() => takeFloor(bargeCandidateRef.current), 500);
       },
-      onError: () => {},
+      onError: (err) => { if (MIC_BLOCKED.test(String(err?.name || err))) reportBlockedMic(); },
       onEnd: () => {
         setMicActive(false);
+        if (micBlockedRef.current) return;
         if (isMountedRef.current && voiceStatusRef.current === 'speaking' && !bargeInTriggeredRef.current) {
           updateVoiceStatus('reconnecting');
           recognitionRestartTimerRef.current = setTimeout(startBargeInListening, 300);
@@ -286,6 +347,14 @@ export default function LessonPlayerScreen({
   // Play audio safely using authoritative single audio controller
   const playTutorVoice = useCallback(async (textToSpeak, afterCurrentPlayback = null) => {
     if (!textToSpeak || !isMountedRef.current) return;
+
+    if (textOnlyRef.current) {
+      isProcessingRef.current = false;
+      setLastSpokenText(textToSpeak);
+      if (afterCurrentPlayback) afterCurrentPlayback();
+      else startContinuousListening();
+      return;
+    }
 
     if (realtimeRef.current?.connected) {
       currentTutorSpeechRef.current = textToSpeak;
@@ -333,8 +402,10 @@ export default function LessonPlayerScreen({
     eventType = null,
     deliveryToken = null
   ) => {
-    if (!currentLesson || isProcessingRef.current) return;
+    if (!currentLesson || isProcessingRef.current) return false;
 
+    setChatError('');
+    setAwaitingContinue(false);
     ensureAudioContext();
     stopAllAudioAndMic();
     isProcessingRef.current = true;
@@ -346,6 +417,7 @@ export default function LessonPlayerScreen({
       const updatedHistory = userPrompt
         ? [...currentHistory, { sender: 'me', text: userPrompt }]
         : currentHistory;
+      setConversationMessages(updatedHistory);
 
       const res = await lessonAPI.getChatGuidance(
         child?.id || 1,
@@ -358,7 +430,7 @@ export default function LessonPlayerScreen({
         deliveryToken
       );
 
-      if (!isMountedRef.current || requestId !== guidanceRequestRef.current) return;
+      if (!isMountedRef.current || requestId !== guidanceRequestRef.current) return true;
 
       const {
         tutor_reply,
@@ -374,7 +446,7 @@ export default function LessonPlayerScreen({
           sender: 'tutor',
           text: tutor_reply,
           speech_text,
-          phase: res.data.pedagogical_state?.current_phase || null,
+          phase: res.data.pedagogical_state?.current_phase || '',
         }
       ];
       historyRef.current = newHistory;
@@ -394,26 +466,35 @@ export default function LessonPlayerScreen({
       const afterPlayback = requires_delivery_confirmation && delivery_token
         ? () => {
             pendingDeliveryRef.current = delivery_token;
+            setAwaitingContinue(true);
             startContinuousListening();
           }
         : null;
       await playTutorVoice(textToSpeak, afterPlayback);
-
+      // The welcome has no delivery to confirm, so offer Continue there as well.
+      if (textOnlyRef.current && res.data.pedagogical_state?.current_phase === 'GREETING') setAwaitingContinue(true);
+      return true;
     } catch (e) {
       console.error('Tutor guidance voice error:', e);
+      if (!isMountedRef.current || requestId !== guidanceRequestRef.current) return false;
+      setConversationMessages(historyRef.current);
+      setChatError('Ms Ade could not reply just now. Please send that again.');
+      if (deliveryToken) setAwaitingContinue(true);
       if (deliveryToken) pendingDeliveryRef.current = deliveryToken;
       isProcessingRef.current = false;
       updateVoiceStatus('listening');
       startContinuousListening();
+      return false;
     }
   }, [child, dayNumber, ensureAudioContext, stopAllAudioAndMic, playTutorVoice, startContinuousListening, updateVoiceStatus]);
 
   // Student spoken input received from microphone
   const handleStudentVoiceInput = (transcript) => {
-    if (!transcript || isVoicePausedRef.current) return;
-    const deliveryToken = pendingDeliveryRef.current;
-    pendingDeliveryRef.current = null;
-    triggerGuidance(
+    if (!transcript || isVoicePausedRef.current) return false;
+    // A question about the current explanation is answered before moving on.
+    const deliveryToken = looksLikeLearnerQuestion(transcript) ? null : pendingDeliveryRef.current;
+    if (deliveryToken) pendingDeliveryRef.current = null;
+    return triggerGuidance(
       transcript,
       activeLessonRef.current,
       deliveryToken ? 'teacher_delivery_completed' : null,
@@ -431,13 +512,48 @@ export default function LessonPlayerScreen({
     isVoicePausedRef.current = false;
     setIsVoicePaused(false);
     if (realtimeRef.current?.connected) {
-      realtimeRef.current.cancelResponse();
+      realtimeRef.current.silence();
+      scheduleResumeAfterSilence();
       updateVoiceStatus('listening');
       setMicActive(true);
       return;
     }
     startContinuousListening();
   };
+
+  const clearResumeTimer = () => {
+    if (learnerSilenceTimerRef.current) clearTimeout(learnerSilenceTimerRef.current);
+    learnerSilenceTimerRef.current = null;
+  };
+
+  // After an interruption the learner has the floor. Ms Ade only carries on by
+  // herself if nothing is said, so she never talks over a child who is answering.
+  const scheduleResumeAfterSilence = (realtime = realtimeRef.current) => {
+    clearResumeTimer();
+    learnerSilenceTimerRef.current = setTimeout(() => {
+      learnerSilenceTimerRef.current = null;
+      if (!isMountedRef.current || isVoicePausedRef.current || !realtime?.connected || talkingRef.current
+        || realtime.hasActiveResponse() || realtimeEventInFlightRef.current) return;
+      resumeCurrentTurn(realtime);
+    }, LEARNER_SILENCE_MS);
+  };
+
+  const resumeCurrentTurn = (realtime = realtimeRef.current) => {
+    const instructions = continuationInstruction(realtimePhaseInstructionRef.current, interruptedSpeechRef.current);
+    const phase = realtimeStateRef.current?.current_phase;
+    if (TEACHER_DELIVERY_PHASE_LIST.includes(phase)) return requestCurrentTeacherTurn(instructions, phase, realtime);
+    if (ACADEMIC_PHASE_LIST.includes(phase)) {
+      return realtime.createResponse(realtimePhaseInstructionRef.current, 'academic_feedback');
+    }
+    return false;
+  };
+
+  // Moving into a teacher-led phase must not speak that phase twice.
+  const academicFollowUp = (data) => (
+    TEACHER_DELIVERY_PHASE_LIST.includes(data.pedagogical_state?.current_phase)
+      ? 'In one short sentence, tell the learner what was good about their answer. Do not summarise the lesson yet. Then stop.'
+      : data.phase_instruction
+  );
 
   const applyRealtimeAuthority = useCallback((data, realtime = realtimeRef.current) => {
     if (!data) return;
@@ -519,8 +635,45 @@ export default function LessonPlayerScreen({
   // response because those paths bind the backend phase token and request key.
   const realtimeResponseTag = (_state, fallback = 'academic_prompt') => fallback;
 
-  const handleStartClass = async () => {
+  const beginClass = () => {
+    setUserPaused(false);
+    isVoicePausedRef.current = false;
+    setIsVoicePaused(false);
+    setHasStartedVoice(true);
+    setChatError('');
+    setCaption('');
+    setMobileTab('chat');
+  };
+
+  const handleStartTyping = async () => {
     if (!lesson || hasStartedVoice) return;
+    textOnlyRef.current = true;
+    setTextOnly(true);
+    beginClass();
+    updateVoiceStatus('ready');
+    isProcessingRef.current = false;
+    const resume = pendingResumeRef.current || { mode: 'new' };
+    if (resume.mode === 'active_question') {
+      const alreadyShown = historyRef.current.at(-1)?.sender === 'tutor';
+      if (!alreadyShown) {
+        historyRef.current = [...historyRef.current, { sender: 'tutor', text: resume.question, phase: resume.state?.current_phase || '' }];
+        setConversationMessages(historyRef.current);
+      }
+      return;
+    }
+    if (resume.mode === 'complete') return;
+    await triggerGuidance(null, lesson, resume.mode === 'resume_phase' ? 'resume' : null);
+  };
+
+  const handleStartClass = async () => {
+    if (!lesson || hasStartedVoice || startingRef.current) return;
+    startingRef.current = true;
+    textOnlyRef.current = false;
+    setTextOnly(false);
+    try { await startVoiceClass(); } finally { startingRef.current = false; }
+  };
+
+  const startVoiceClass = async () => {
     // Invalidate late REST/TTS work and silence every provider before opening
     // the single authoritative Realtime voice.
     guidanceRequestRef.current += 1;
@@ -529,20 +682,21 @@ export default function LessonPlayerScreen({
     realtimeRequestedTurnRef.current.clear();
     stopAllAudioAndMic();
     ensureAudioContext();
-    setHasStartedVoice(true);
-    isVoicePausedRef.current = false;
-    setIsVoicePaused(false);
+    beginClass();
+    micBlockedRef.current = false;
     updateVoiceStatus('connecting');
+    const stillWanted = () => isMountedRef.current && !isVoicePausedRef.current && !textOnlyRef.current;
 
     let realtimeStarted = false;
     try {
-      const tokenResponse = await voiceAPI.createRealtimeSession(child?.id || 1, lesson.id, dayNumber);
+      const tokenResponse = await voiceAPI.createRealtimeSession(child?.id || 1, lesson.id, dayNumber, micModeRef.current);
       realtimeBaseInstructionsRef.current = tokenResponse.data.base_instructions || '';
       realtimeStateRef.current = tokenResponse.data.pedagogical_state || {};
       let realtime;
       realtime = new RealtimeClassroom({
         onSpeechStarted: () => {
           if (!isMountedRef.current || isVoicePausedRef.current) return;
+          clearResumeTimer();
           updateVoiceStatus('listening');
           setMicActive(true);
         },
@@ -551,6 +705,11 @@ export default function LessonPlayerScreen({
         },
         onTranscript: (text) => {
           lastRealtimeStudentTranscriptRef.current = text;
+          if (isMountedRef.current) setConversationMessages((messages) => [...messages, { sender: 'me', text }]);
+        },
+        onTutorCaption: (text) => {
+          partialSpeechRef.current = text;
+          if (isMountedRef.current && !isVoicePausedRef.current) setCaption(text);
         },
         onTutorSpeaking: () => {
           if (isMountedRef.current) updateVoiceStatus('speaking');
@@ -583,6 +742,7 @@ export default function LessonPlayerScreen({
               reason: 'function_call',
             });
           }
+          setCaption('');
           if (name !== 'submit_academic_response') return;
           const parsedCall = parseRealtimeToolArguments({
             rawArguments, responseStatus, interrupted, cancelled,
@@ -597,7 +757,7 @@ export default function LessonPlayerScreen({
             return;
           }
           const authoritativePhase = realtimeStateRef.current?.current_phase;
-          const academicPhases = ['UNDERSTANDING_CHECK', 'GUIDED_PRACTICE', 'APPLICATION', 'MASTERY_CHECK'];
+          const academicPhases = ACADEMIC_PHASE_LIST;
           if (!academicPhases.includes(authoritativePhase)) {
             realtime.sendFunctionOutput(callId, {
               accepted_as_academic_evidence: false,
@@ -630,7 +790,7 @@ export default function LessonPlayerScreen({
               authoritative_state: data.pedagogical_state,
               evaluation: data.evaluation,
               instruction: data.phase_instruction,
-            }, data.phase_instruction, realtimeResponseTag(data.pedagogical_state, 'academic_feedback'));
+            }, academicFollowUp(data), realtimeResponseTag(data.pedagogical_state, 'academic_feedback'));
             lastRealtimeStudentTranscriptRef.current = '';
           } catch (error) {
             console.warn('Realtime academic tool failed safely:', error);
@@ -646,14 +806,24 @@ export default function LessonPlayerScreen({
             );
           }
         },
-        onTutorDone: async ({ completed, transcript, hadAudio, responseTag, responseMetadata }) => {
+        onTutorDone: async ({ completed, interrupted, transcript, hadAudio, responseTag, responseMetadata }) => {
           if (!isMountedRef.current || isVoicePausedRef.current) return;
+          setCaption('');
           updateVoiceStatus('listening');
           setMicActive(true);
           const requestKey = responseMetadata?.requestKey || null;
           if (!completed || !hadAudio) {
             realtimeRequestedTurnRef.current.release(requestKey);
             traceRealtimeAuthority('request_key.released', { requestKey, reason: completed ? 'no_audio' : 'not_completed' });
+            if (interrupted) {
+              // Remember only teaching that was cut off, not a cut-off side remark.
+              if (responseTag === 'teacher_delivery') interruptedSpeechRef.current = transcript || partialSpeechRef.current;
+              if (transcript) {
+                setConversationMessages((messages) => [...messages, { sender: 'tutor', text: `${transcript} …` }]);
+              }
+              scheduleResumeAfterSilence(realtime);
+              return;
+            }
             if (responseMetadata?.deliveryToken === realtimeDeliveryTokenRef.current
               && responseMetadata?.authoritativePhase === realtimeStateRef.current?.current_phase) {
               requestCurrentTeacherTurn(
@@ -676,9 +846,10 @@ export default function LessonPlayerScreen({
             || null;
           if (transcript) {
             setLastSpokenText(transcript);
+            partialSpeechRef.current = '';
             setConversationMessages((messages) => [
               ...messages,
-              { sender: 'tutor', text: transcript, speech_text: transcript, phase: completedPhase },
+              { sender: 'tutor', text: transcript, speech_text: transcript, phase: completedPhase || '' },
             ]);
           }
           if (responseTag === 'lesson_complete') {
@@ -693,8 +864,8 @@ export default function LessonPlayerScreen({
           }
           realtimeEventInFlightRef.current = true;
           try {
-            const teacherDeliveryPhases = ['GREETING', 'TEACHING', 'WORKED_EXAMPLE_1', 'WORKED_EXAMPLE_2', 'WORKED_EXAMPLE_3', 'LESSON_SUMMARY'];
-            const academicPhases = ['UNDERSTANDING_CHECK', 'GUIDED_PRACTICE', 'APPLICATION', 'MASTERY_CHECK'];
+            const teacherDeliveryPhases = TEACHER_DELIVERY_PHASE_LIST;
+            const academicPhases = ACADEMIC_PHASE_LIST;
             const isAuthoritativeTeacherDelivery = responseTag === 'teacher_delivery'
               && teacherDeliveryPhases.includes(completedPhase)
               && Boolean(responseMetadata?.deliveryToken)
@@ -722,7 +893,9 @@ export default function LessonPlayerScreen({
               // a separately tagged response after addressing the learner.
               lastRealtimeStudentTranscriptRef.current = '';
               requestCurrentTeacherTurn(
-                `${realtimePhaseInstructionRef.current}\nThe learner has just spoken during this teacher-led phase. Respond directly to what they said, help or clarify if requested, then resume and fully deliver the current phase from the interrupted point. Do not count their acknowledgement as completion.`,
+                responseTag === 'academic_feedback'
+                  ? realtimePhaseInstructionRef.current
+                  : continuationInstruction(`${realtimePhaseInstructionRef.current}\nThe learner has just spoken during this teacher-led phase. Respond directly to what they said, help or clarify if requested, then resume and fully deliver the current phase from the interrupted point. Do not count their acknowledgement as completion.`, interruptedSpeechRef.current),
                 realtimeStateRef.current?.current_phase,
                 realtime,
               );
@@ -744,13 +917,16 @@ export default function LessonPlayerScreen({
             }
             if (academicPhases.includes(completedPhase)
               && responseTag === 'academic_feedback'
+              && reaskCountRef.current < 1
               && !teacherDeliveryLooksComplete(completedPhase, transcript)) {
+              reaskCountRef.current += 1;
               realtime.createResponse(
                 `${realtimePhaseInstructionRef.current}\nYour previous response ended with a transition but did not deliver the current academic question or task. Ask the required concrete question now. Never stop after saying that you will move to the next step.`,
                 'academic_feedback',
               );
               return;
             }
+            reaskCountRef.current = 0;
             const unsubmittedStudentResponse = String(lastRealtimeStudentTranscriptRef.current || '').trim();
             if (academicPhases.includes(completedPhase)
               && responseTag !== 'academic_feedback'
@@ -765,7 +941,7 @@ export default function LessonPlayerScreen({
               applyRealtimeAuthority(data, realtime);
               lastRealtimeStudentTranscriptRef.current = '';
               realtime.createResponse(
-                data.phase_instruction,
+                academicFollowUp(data),
                 realtimeResponseTag(data.pedagogical_state, 'academic_feedback'),
               );
               return;
@@ -786,6 +962,7 @@ export default function LessonPlayerScreen({
               student_response: deliveryToken ? null : (lastRealtimeStudentTranscriptRef.current || null),
             });
             applyRealtimeAuthority(data, realtime);
+            if (deliveryToken) interruptedSpeechRef.current = '';
             realtimeRequestedTurnRef.current.release(requestKey);
             traceRealtimeAuthority('request_key.released', { requestKey, reason: 'backend_acknowledged' });
             lastRealtimeStudentTranscriptRef.current = '';
@@ -822,31 +999,46 @@ export default function LessonPlayerScreen({
           if (health.connectionState === 'failed' || health.connectionState === 'disconnected') updateVoiceStatus('reconnecting');
         },
         onError: (message) => console.warn('Realtime classroom:', message),
-      });
+      }, { micMode: micModeRef.current, turnDetection: tokenResponse.data.turn_detection });
       await realtime.connect(tokenResponse.data.client_secret);
-      if (!isMountedRef.current) {
+      if (!stillWanted()) {
         realtime.close();
         return;
       }
       realtimeRef.current = realtime;
       const startData = await postRealtimeEvent({ event_type: 'start_class' });
+      if (!stillWanted()) {
+        realtime.close();
+        if (realtimeRef.current === realtime) realtimeRef.current = null;
+        return;
+      }
       applyRealtimeAuthority(startData, realtime);
-      requestCurrentTeacherTurn(startData.phase_instruction, 'START', realtime);
+      if (startData.practice_ready) {
+        realtime.createResponse(startData.phase_instruction, 'lesson_complete');
+      } else if (startData.delivery_token) {
+        requestCurrentTeacherTurn(
+          continuationInstruction(startData.phase_instruction, interruptedSpeechRef.current), 'START', realtime);
+      } else {
+        // Returning in the middle of a question: there is no teaching to deliver, so
+        // without this Ms Ade stayed silent.
+        realtime.createResponse(startData.phase_instruction, 'academic_feedback');
+      }
       realtimeStarted = true;
       updateVoiceStatus('speaking');
       setMicActive(true);
     } catch (error) {
       console.warn('Realtime unavailable; using classroom voice fallback.', error);
+      if (MIC_BLOCKED.test(String(error?.name))) reportBlockedMic();
       realtimeRef.current?.close();
       realtimeRef.current = null;
     }
 
-    if (realtimeStarted) return;
+    if (realtimeStarted || !stillWanted()) return;
 
     const resume = pendingResumeRef.current || { mode: 'new' };
     if (resume.mode === 'complete') {
       updateVoiceStatus('paused');
-      realtimeRef.current?.setMuted(true);
+      setHasStartedVoice(false);
       return;
     }
     if (resume.mode === 'active_question') {
@@ -870,35 +1062,197 @@ export default function LessonPlayerScreen({
     }, 4500);
   };
 
-  // Toggle pause/resume voice tutor
-  const handleToggleVoicePause = () => {
-    if (isVoicePaused) {
-      // Resume
+  const flushTime = useCallback(async () => {
+    const seconds = unsentSecondsRef.current;
+    const activeId = activeLessonRef.current?.id;
+    if (!seconds || !activeId) return;
+    unsentSecondsRef.current = 0;
+    try {
+      const { data } = await studyAPI.heartbeat(child?.id || 1, activeId, dayNumber, seconds);
+      if (!isMountedRef.current) return;
+      setTargetSeconds(data.target_seconds);
+      // The server is the record; only correct the display when they truly differ.
+      setElapsed((shown) => (Math.abs(shown - data.active_seconds) > 20 && data.active_seconds ? data.active_seconds : shown));
+    } catch (_) {
+      unsentSecondsRef.current += seconds;
+    }
+  }, [child, dayNumber]);
+
+  const stopClassroom = () => {
+    guidanceRequestRef.current += 1;
+    clearResumeTimer();
+    isVoicePausedRef.current = true;
+    setIsVoicePaused(true);
+    isProcessingRef.current = false;
+    if (partialSpeechRef.current && realtimeRef.current?.connected
+      && TEACHER_DELIVERY_PHASE_LIST.includes(realtimeStateRef.current?.current_phase)) {
+      interruptedSpeechRef.current = partialSpeechRef.current;
+    }
+    realtimeRef.current?.close();
+    realtimeRef.current = null;
+    realtimeEventInFlightRef.current = false;
+    pendingRealtimeTutorDoneRef.current = null;
+    talkingRef.current = false;
+    setTalking(false);
+    stopAllAudioAndMic();
+    setCaption('');
+    updateVoiceStatus('paused');
+    flushTime();
+  };
+
+  // Everything taught so far is saved on the server, so a pause can last a minute or a week.
+  const handlePause = () => {
+    stopClassroom();
+    setUserPaused(true);
+  };
+
+  const refreshResumePoint = async () => {
+    const { data } = await lessonAPI.getSession(child?.id || 1, activeLessonRef.current.id, dayNumber);
+    pendingResumeRef.current = resolveLessonResume(data);
+    return data;
+  };
+
+  const handleResume = async () => {
+    if (textOnlyRef.current) {
       isVoicePausedRef.current = false;
       setIsVoicePaused(false);
-      ensureAudioContext();
-      realtimeRef.current?.setMuted(false);
+      setUserPaused(false);
+      updateVoiceStatus('ready');
+      const last = historyRef.current.at(-1);
+      if (last?.sender !== 'tutor') triggerGuidance(null, activeLessonRef.current, 'resume');
+      return;
+    }
+    try { await refreshResumePoint(); } catch (_) { /* the class start re-reads it */ }
+    if (startingRef.current) return;
+    startingRef.current = true;
+    try { await startVoiceClass(); } finally { startingRef.current = false; }
+  };
+
+  const handleEndClass = async () => {
+    stopClassroom();
+    setUserPaused(false);
+    setHasStartedVoice(false);
+    textOnlyRef.current = false;
+    setTextOnly(false);
+    updateVoiceStatus('ready');
+    try { await refreshResumePoint(); } catch (_) { /* the next start re-reads it */ }
+  };
+
+  const changeMicMode = (mode) => {
+    micModeRef.current = mode;
+    setMicMode(mode);
+    talkingRef.current = false;
+    setTalking(false);
+    try { localStorage.setItem('hwe.micMode', mode); } catch (_) { /* private browsing */ }
+    if (realtimeRef.current?.connected) realtimeRef.current.setMicMode(mode);
+    else if (hasStartedVoice && !textOnlyRef.current && voiceStatusRef.current !== 'speaking' && !isProcessingRef.current) {
+      speechService.stopListening();
       startContinuousListening();
-    } else {
-      // Pause
-      isVoicePausedRef.current = true;
-      setIsVoicePaused(true);
-      updateVoiceStatus('paused');
-      realtimeRef.current?.setMuted(true);
-      stopAllAudioAndMic();
     }
   };
 
-  const handleEndClass = () => {
-    guidanceRequestRef.current += 1;
-    isVoicePausedRef.current = true;
-    setIsVoicePaused(true);
-    realtimeRef.current?.close();
-    realtimeRef.current = null;
-    stopAllAudioAndMic();
-    updateVoiceStatus('paused');
-    setHasStartedVoice(false);
+  const toggleTalking = () => {
+    const next = !talkingRef.current;
+    talkingRef.current = next;
+    setTalking(next);
+    const realtime = realtimeRef.current;
+    if (realtime?.connected) {
+      if (next) {
+        clearResumeTimer();
+        realtime.silence();
+      }
+      realtime.setTalking(next);
+      updateVoiceStatus(next ? 'listening' : 'thinking');
+      if (!next) scheduleResumeAfterSilence(realtime);
+      return;
+    }
+    if (next) handleManualInterrupt();
   };
+
+  const sendTypedToRealtime = async (text) => {
+    const realtime = realtimeRef.current;
+    if (realtimeEventInFlightRef.current) {
+      setChatError('Ms Ade is checking your last answer. Please send that again in a moment.');
+      return false;
+    }
+    clearResumeTimer();
+    realtime.silence();
+    setCaption('');
+    setConversationMessages((messages) => [...messages, { sender: 'me', text }]);
+    realtime.addUserText(text);
+    if (!ACADEMIC_PHASE_LIST.includes(realtimeStateRef.current?.current_phase)) {
+      lastRealtimeStudentTranscriptRef.current = '';
+      realtime.createResponse(
+        'The learner typed the message above. Reply to it directly in one or two short sentences. Do not continue the lesson yet.',
+        'teacher_conversation',
+      );
+      return true;
+    }
+    realtimeEventInFlightRef.current = true;
+    updateVoiceStatus('thinking');
+    try {
+      const data = await postRealtimeEvent({ event_type: 'academic_response', student_response: text });
+      applyRealtimeAuthority(data, realtime);
+      lastRealtimeStudentTranscriptRef.current = '';
+      realtime.createResponse(academicFollowUp(data), 'academic_feedback');
+      return true;
+    } catch (error) {
+      console.warn('Typed answer could not be checked:', error);
+      setConversationMessages((messages) => messages.slice(0, -1));
+      setChatError('Your answer could not be checked just now. Please send it again.');
+      return false;
+    } finally {
+      realtimeEventInFlightRef.current = false;
+    }
+  };
+
+  const handleSendText = async (text) => {
+    const message = text.trim();
+    if (!message || userPaused || !lesson) return false;
+    setChatError('');
+    if (realtimeRef.current?.connected) return sendTypedToRealtime(message);
+    if (voiceStatusRef.current === 'connecting' && !textOnlyRef.current) {
+      setChatError('Ms Ade is still joining. Please send that again in a moment.');
+      return false;
+    }
+    if (!hasStartedVoice) {
+      textOnlyRef.current = true;
+      setTextOnly(true);
+      beginClass();
+    } else if (isProcessingRef.current && voiceStatusRef.current === 'thinking') {
+      setChatError('Ms Ade is still replying. Please send that again in a moment.');
+      return false;
+    }
+    guidanceRequestRef.current += 1;
+    speechService.cancelAllSpeech();
+    isProcessingRef.current = false;
+    return handleStudentVoiceInput(message);
+  };
+
+  const handleContinue = () => {
+    const token = pendingDeliveryRef.current;
+    pendingDeliveryRef.current = null;
+    guidanceRequestRef.current += 1;
+    speechService.cancelAllSpeech();
+    isProcessingRef.current = false;
+    triggerGuidance('Continue', activeLessonRef.current, token ? 'teacher_delivery_completed' : null, token);
+  };
+
+  // Lesson clock: counts only while the class is running, never while paused.
+  const clockRunning = hasStartedVoice && !userPaused && !practiceReady && voiceStatus !== 'connecting';
+  useEffect(() => {
+    if (!clockRunning) return undefined;
+    const timer = setInterval(() => {
+      if (textOnlyRef.current && document.hidden) return;
+      setElapsed((value) => value + 1);
+      unsentSecondsRef.current += 1;
+      if (unsentSecondsRef.current >= HEARTBEAT_SECONDS) flushTime();
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+      flushTime();
+    };
+  }, [clockRunning, flushTime]);
 
   // Initial Mount: Load lesson & start hands-free voice loop
   useEffect(() => {
@@ -907,6 +1261,13 @@ export default function LessonPlayerScreen({
     isVoicePausedRef.current = false;
     setHasStartedVoice(false);
     setIsVoicePaused(false);
+    setUserPaused(false);
+    setElapsed(0);
+    setLoadError('');
+    textOnlyRef.current = false;
+    setTextOnly(false);
+    interruptedSpeechRef.current = '';
+    unsentSecondsRef.current = 0;
     pendingDeliveryRef.current = null;
     updateVoiceStatus('connecting');
 
@@ -916,6 +1277,11 @@ export default function LessonPlayerScreen({
         if (!isMountedRef.current || mountCycle !== mountCycleRef.current) return;
         setLesson(res.data);
         activeLessonRef.current = res.data;
+        studyAPI.getTimer(child?.id || 1, res.data.id, dayNumber).then(({ data }) => {
+          if (!isMountedRef.current || mountCycle !== mountCycleRef.current) return;
+          setElapsed(data.active_seconds);
+          setTargetSeconds(data.target_seconds);
+        }).catch(() => {});
 
         try {
           const sessionRes = await lessonAPI.getSession(child?.id || 1, res.data.id, dayNumber);
@@ -936,6 +1302,7 @@ export default function LessonPlayerScreen({
         updateVoiceStatus('ready');
       } catch (e) {
         console.error('Lesson loading error:', e);
+        if (isMountedRef.current) setLoadError(e.response?.data?.detail || 'This lesson could not be opened.');
       }
     };
 
@@ -946,11 +1313,12 @@ export default function LessonPlayerScreen({
       mountCycleRef.current += 1;
       guidanceRequestRef.current += 1;
       pendingDeliveryRef.current = null;
+      clearResumeTimer();
       realtimeRef.current?.close();
       realtimeRef.current = null;
       stopAllAudioAndMic();
     };
-  }, [lessonId]); // Runs on lesson load
+  }, [lessonId, dayNumber]); // Runs on lesson load
 
   const handleProceedToQuiz = () => {
     if (!practiceReady) return;
@@ -963,7 +1331,8 @@ export default function LessonPlayerScreen({
   if (!lesson) {
     return (
       <div style={{ height: '100vh', background: '#FAF7FD', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--plum)' }}>
-        <h2>Loading lesson material...</h2>
+        {loadError ? <div style={{ textAlign: 'center' }}><h2>{loadError}</h2><button className="btn btn-primary" onClick={onExit}>Back to dashboard</button></div>
+          : <h2>Loading lesson material...</h2>}
       </div>
     );
   }
@@ -983,89 +1352,65 @@ export default function LessonPlayerScreen({
           </div>
         </div>
 
-        <div className="lb-progress">
-          <div className="track"><span style={{ width: '100%' }} /></div>
+        <div className="lesson-timer" role="timer" aria-label="Lesson time">
+          <div className="lesson-timer-text"><strong>{formatClock(elapsed)}</strong><span>of {targetSeconds ? formatClock(targetSeconds) : '…'}</span></div>
+          <div className="lesson-timer-track"><span style={{ width: `${timerProgress(elapsed, targetSeconds)}%` }} /></div>
         </div>
 
-        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-          <button
-            onClick={hasStartedVoice ? handleEndClass : handleStartClass}
-            className={`voice-toggle-pill ${isVoicePaused ? 'paused' : 'active'}`}
-            title={!hasStartedVoice ? 'Start the live class' : 'End the live class'}
-          >
-            {!hasStartedVoice ? '🎙️ Start Class' : '⏹ End Class'}
-          </button>
-
-          <div className="pill" style={{ background: '#F3E8FF', color: 'var(--grape)' }}>
-            Day {dayNumber} · {activityType}
-          </div>
+        <div className="lesson-bar-actions">
+          {hasStartedVoice && !practiceReady && (
+            <button className="lesson-bar-btn" onClick={userPaused ? handleResume : handlePause}>{userPaused ? '▶ Resume' : '⏸ Pause'}</button>
+          )}
+          {hasStartedVoice && <button className="lesson-bar-btn quiet" onClick={handleEndClass}>End class</button>}
         </div>
       </div>
 
-      {/* Main Single-Pane Centered Textbook View */}
-      <div className="lesson-body-single">
-        <div className="doc-viewport">
-          <LessonDocView
-            lesson={lesson}
-            levelLabel={levelLabel}
-            dayNumber={dayNumber}
-            activityType={activityType}
-            onProceedToQuiz={handleProceedToQuiz}
-            practiceReady={practiceReady}
-            conversationMessages={conversationMessages}
-          />
-        </div>
+      <div className="lesson-tabs" role="tablist">
+        <button role="tab" aria-selected={mobileTab === 'chat'} onClick={() => setMobileTab('chat')}>Ms Ade</button>
+        <button role="tab" aria-selected={mobileTab === 'notes'} onClick={() => setMobileTab('notes')}>Lesson notes</button>
       </div>
 
-      {/* Elegant Floating Voice Tutor Status Bar & Live Radar Orb */}
-      <div className={`floating-voice-bar ${voiceStatus} ${hasStartedVoice ? 'live-active' : ''}`}>
-        <div className="voice-bar-left" onClick={!hasStartedVoice ? handleStartClass : undefined} title={!hasStartedVoice ? 'Start the live class' : undefined}>
-          <div className={`voice-avatar-orb ${voiceStatus}`}>
-            👩🏾‍🏫
-            {voiceStatus === 'speaking' && <span className="ring-pulse green" />}
-            {voiceStatus === 'listening' && <span className="ring-pulse blue" />}
-            {voiceStatus === 'thinking' && <span className="ring-pulse amber" />}
-            {(voiceStatus === 'connecting' || voiceStatus === 'reconnecting') && <span className="ring-pulse amber" />}
+      <div className={`lesson-split show-${mobileTab}`}>
+        <div className="lesson-split-notes">
+          <div className="doc-viewport">
+            <LessonDocView
+              lesson={lesson}
+              levelLabel={levelLabel}
+              dayNumber={dayNumber}
+              activityType={activityType}
+              onProceedToQuiz={handleProceedToQuiz}
+              practiceReady={practiceReady}
+              conversationMessages={conversationMessages}
+              onDownload={(kind) => studyAPI.downloadPdf(child?.id || 1, lesson.id, dayNumber, kind)}
+              studySection={<StudyMaterials childId={child?.id || 1} lessonId={lesson.id} dayNumber={dayNumber}
+                onDownload={() => studyAPI.downloadPdf(child?.id || 1, lesson.id, dayNumber, 'activity')} />}
+            />
           </div>
-
         </div>
-
-        {!hasStartedVoice && <div className="voice-bar-actions">
-          {!hasStartedVoice && voiceStatus !== 'paused' && (
-            <button className="voice-action-btn start-class-btn" onClick={handleStartClass}>🎙️ Start Class</button>
-          )}
-          {voiceStatus === 'speaking' && (
-            <button
-              className="voice-action-btn interrupt-btn"
-              onClick={handleManualInterrupt}
-              title="Optional backup if hands-free interruption is not detected"
-            >
-              🎤 Tap if needed
-            </button>
-          )}
-
-          {voiceStatus === 'speaking' && lastSpokenText && (
-            <button
-              className="voice-action-btn replay-btn"
-              onClick={() => {
-                ensureAudioContext();
-                playTutorVoice(lastSpokenText);
-              }}
-              title="Replay what Ms Ade just said"
-            >
-              🔊 Replay
-            </button>
-          )}
-
-          <button
-            className="voice-action-btn quiz-shortcut-btn"
-            onClick={handleProceedToQuiz}
-            disabled={!practiceReady}
-            title="Start lesson practice quiz"
-          >
-            {practiceReady ? 'Start Quiz 🏆' : 'Quiz Locked'}
-          </button>
-        </div>}
+        <ClassroomPanel
+          status={voiceStatus}
+          started={hasStartedVoice}
+          paused={userPaused}
+          textOnly={textOnly}
+          complete={practiceReady}
+          resuming={elapsed > 0}
+          messages={conversationMessages}
+          caption={caption}
+          error={chatError}
+          micMode={micMode}
+          talking={talking}
+          awaitingContinue={awaitingContinue && (textOnly || voiceStatus !== 'speaking')}
+          onStartVoice={handleStartClass}
+          onStartTyping={handleStartTyping}
+          onResume={handleResume}
+          onSend={handleSendText}
+          onContinue={handleContinue}
+          onInterrupt={handleManualInterrupt}
+          onMicMode={changeMicMode}
+          onToggleTalking={toggleTalking}
+          onListen={textOnly ? (text) => speechService.playAuthoritativeAudio(text, () => {}, () => {}) : null}
+          onQuiz={handleProceedToQuiz}
+        />
       </div>
     </div>
   );

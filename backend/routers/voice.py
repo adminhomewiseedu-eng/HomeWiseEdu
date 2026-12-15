@@ -44,6 +44,12 @@ MIC_PROFILES = {
 }
 
 
+def turn_detection(mode: str) -> dict:
+    mic = MIC_PROFILES[mode]
+    return {"type": "server_vad", "threshold": mic["threshold"], "prefix_padding_ms": 300,
+            "silence_duration_ms": mic["silence_ms"], "create_response": True, "interrupt_response": mic["interrupt"]}
+
+
 def _realtime_classroom_instructions(child, lesson, active_day, state) -> str:
     curriculum = {
         "student_name": child.name,
@@ -168,14 +174,7 @@ async def create_realtime_session(
                 "noise_reduction": {"type": mic["noise"]},
                 # Volume-based turn detection: unlike semantic detection it has a
                 # threshold, so household noise does not start a turn.
-                "turn_detection": {
-                    "type": "server_vad",
-                    "threshold": mic["threshold"],
-                    "prefix_padding_ms": 300,
-                    "silence_duration_ms": mic["silence_ms"],
-                    "create_response": True,
-                    "interrupt_response": mic["interrupt"],
-                },
+                "turn_detection": turn_detection(req.mic_mode),
             },
             "output": {"voice": settings.OPENAI_REALTIME_VOICE, "speed": 0.88},
         },
@@ -200,6 +199,7 @@ async def create_realtime_session(
             "expires_at": data.get("expires_at"),
             "model": (data.get("session") or {}).get("model", settings.OPENAI_REALTIME_MODEL),
             "base_instructions": base_instructions,
+            "turn_detection": {mode: turn_detection(mode) for mode in MIC_PROFILES},
             "pedagogical_state": authoritative_state or {},
         }
     except HTTPException:

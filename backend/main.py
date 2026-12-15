@@ -27,6 +27,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Cache-Control"],
+    expose_headers=["Content-Disposition"],
 )
 app.mount("/uploads/audio", StaticFiles(directory=settings.TTS_CACHE_DIR), name="audio")
 

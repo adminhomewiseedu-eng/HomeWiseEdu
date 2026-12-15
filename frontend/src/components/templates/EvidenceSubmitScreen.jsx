@@ -80,13 +80,13 @@ export default function EvidenceSubmitScreen({ lesson, lessonId, dayNumber = 1, 
         <section className="quiz-complete-banner">
           <div className="quiz-complete-icon">🏆</div>
           <div className="quiz-complete-copy">
-            <span>Quiz complete</span>
+            <span>{quizResult ? 'Quiz complete' : 'Class complete'}</span>
             <h1>Wonderful effort, {studentName}!</h1>
             <p>Ms Ade is proud of your work. Add one piece of learning evidence to complete today’s lesson.</p>
           </div>
           <div className="quiz-result-score">
-            <strong>{quizScore}/{quizTotal}</strong>
-            <span>{quizPercentage}% score</span>
+            <strong>{quizResult ? `${quizScore}/${quizTotal}` : 'No quiz'}</strong>
+            <span>{quizResult ? `${quizPercentage}% score` : 'for this lesson'}</span>
           </div>
         </section>
 

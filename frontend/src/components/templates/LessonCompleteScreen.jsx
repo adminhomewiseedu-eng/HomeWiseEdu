@@ -14,8 +14,8 @@ export default function LessonCompleteScreen({ child, quizResult, onViewPortfoli
   }, []);
 
   const studentName = child?.name || 'Student';
-  const scoreText = quizResult ? `${quizResult.score}/${quizResult.total_questions || 3}` : '3/3';
-  const xpEarned = quizResult?.xp_earned || 35;
+  const scoreText = quizResult ? `${quizResult.score}/${quizResult.total_questions || 3}` : 'No quiz';
+  const xpEarned = quizResult?.xp_earned;
 
   return (
     <div className="screen active" id="complete">
@@ -36,7 +36,7 @@ export default function LessonCompleteScreen({ child, quizResult, onViewPortfoli
               <div className="l" style={{ color: '#166534' }}>Evidence Verified</div>
             </div>
             <div className="cstat" style={{ background: '#FBF7FF' }}>
-              <div className="v" style={{ color: 'var(--grape)' }}>+{xpEarned}</div>
+              <div className="v" style={{ color: 'var(--grape)' }}>{xpEarned ? `+${xpEarned}` : '⭐'}</div>
               <div className="l" style={{ color: 'var(--grape)' }}>XP Earned</div>
             </div>
           </div>

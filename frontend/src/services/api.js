@@ -123,12 +123,41 @@ export const lessonAPI = {
 export const voiceAPI = {
   getTTSAudio: (text, voiceId = null, signal = undefined) =>
     api.post('/api/voice/tts', { text, voice_id: voiceId }, { signal }),
-  createRealtimeSession: (childId, lessonId, dayNumber = 1) =>
+  createRealtimeSession: (childId, lessonId, dayNumber = 1, micMode = 'auto') =>
     api.post('/api/voice/realtime-session', {
       child_id: childId,
       lesson_id: lessonId,
       day_number: dayNumber,
+      mic_mode: micMode,
     }),
+};
+
+const lessonRef = (childId, lessonId, dayNumber) => ({ child_id: childId, lesson_id: lessonId, day_number: dayNumber });
+
+export const studyAPI = {
+  getPlan: (childId, level) => api.get(`/api/study/plan/${childId}`, { params: level == null ? {} : { level } }),
+  savePlan: (childId, payload) => api.put(`/api/study/plan/${childId}`, payload),
+  getToday: (childId, date) => api.get(`/api/study/today/${childId}`, { params: { date } }),
+  getTimer: (childId, lessonId, dayNumber) => api.get('/api/study/timer', { params: lessonRef(childId, lessonId, dayNumber) }),
+  heartbeat: (childId, lessonId, dayNumber, seconds) =>
+    api.post('/api/study/heartbeat', { ...lessonRef(childId, lessonId, dayNumber), seconds }),
+  getMaterials: (childId, lessonId, dayNumber) => api.post('/api/study/materials', lessonRef(childId, lessonId, dayNumber)),
+  sendChat: (childId, lessonId, dayNumber, kind, message) =>
+    api.post('/api/study/chat', { ...lessonRef(childId, lessonId, dayNumber), kind, message }),
+  downloadPdf: async (childId, lessonId, dayNumber, kind) => {
+    const response = await api.get(`/api/study/lessons/${lessonId}/${kind}.pdf`, {
+      params: { child_id: childId, day_number: dayNumber }, responseType: 'blob',
+    });
+    const name = /filename="([^"]+)"/.exec(response.headers['content-disposition'] || '')?.[1] || `lesson-${kind}.pdf`;
+    const url = URL.createObjectURL(response.data);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  },
 };
 
 export const reportsAPI = {

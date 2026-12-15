@@ -349,6 +349,13 @@ def populate_active_academic_state(state: Dict[str, Any], guidance: Dict[str, An
 
 def ensure_understanding_check_question(state: Dict[str, Any], context: Dict[str, Any]) -> None:
     """Create the first formal check as backend-owned state before Realtime speaks it."""
+    if state.get("current_phase") == "EXTENDED_PRACTICE" and (
+            state.get("active_phase") != "EXTENDED_PRACTICE" or not state.get("active_question")):
+        seed = _unused_practice_question(state, context)
+        if seed:
+            state.update(active_question=seed, active_task=seed, active_phase="EXTENDED_PRACTICE",
+                         active_expected_concept=str(context.get("key_concept") or "")[:1000])
+        return
     if state.get("current_phase") != "UNDERSTANDING_CHECK":
         return
     if state.get("active_phase") == "UNDERSTANDING_CHECK" and state.get("active_question"):
@@ -369,7 +376,7 @@ def ensure_understanding_check_question(state: Dict[str, Any], context: Dict[str
             candidate = str(item).strip()
             answer = ""
         if candidate:
-            candidate = candidate if candidate.endswith("?") else f"{candidate}?"
+            candidate = candidate if candidate[-1] in "?.!" else f"{candidate}?"
             if candidate[:300].lower() in asked:
                 continue
             authored_question = candidate
@@ -442,6 +449,15 @@ def active_question_directive(state: Dict[str, Any], eval_result: Optional[Dict[
     question = state.get("active_question")
     if phase not in ACADEMIC_PHASES or not question or state.get("active_phase") != phase:
         return None
+    if not state.get("question_attempts"):
+        # First time this question is asked: react to the previous answer, then pose it.
+        before = ""
+        if state.get("explain_question"):
+            before = (f"First explain clearly, step by step, the answer to the question they found hard: "
+                      f"'{state['explain_question']}'. ")
+        elif eval_result and eval_result.get("result") == "correct":
+            before = "Praise one specific thing about their last answer in a short sentence. "
+        return before + f"Then invite the learner to answer this question, and stop and wait: '{question}'."
     if eval_result:
         return (
             f"The learner's last answer was judged '{eval_result.get('result', 'unclear')}'. "

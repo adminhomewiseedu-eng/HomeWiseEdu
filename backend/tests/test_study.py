@@ -196,8 +196,11 @@ def test_lesson_fills_chosen_length_then_reviews_notes_then_completes():
     advance = lessons_router.advance_pedagogical_state
     state = advance(checkpoint('MASTERY_CHECK'), 'two', eval_result=CORRECT, context=TIMED)
     assert state['current_phase'] == 'EXTENDED_PRACTICE' and state['mastery_status'] == 'mastered'
+    lessons_router.ensure_understanding_check_question(state, TIMED)
+    assert state['active_question'] == 'What is half of ten?'
     assert "'What is half of ten?'" in lessons_router._realtime_phase_directive(state, TIMED, CORRECT)
-    state = advance({**state, 'active_question': 'What is half of ten?', 'active_phase': 'EXTENDED_PRACTICE'}, 'five', eval_result=CORRECT, context=TIMED)
+    state = advance(state, 'five', eval_result=CORRECT, context=TIMED)
+    lessons_router.ensure_understanding_check_question(state, TIMED)  # nothing unused is left, so no repeat
     assert state['current_phase'] == 'EXTENDED_PRACTICE' and not state['active_question']
     late = {**TIMED, 'elapsed_seconds': 1600}
     state = advance({**state, 'active_question': 'Q', 'active_phase': 'EXTENDED_PRACTICE'}, 'five', eval_result=CORRECT, context=late)
@@ -232,3 +235,12 @@ def test_resuming_inside_a_question_returns_that_question(env):
 def test_mic_profiles_ignore_more_noise_when_asked():
     profiles = voice.MIC_PROFILES
     assert profiles['noisy']['threshold'] > profiles['auto']['threshold'] > 0.5 and not profiles['noisy']['interrupt']
+
+
+def test_typed_chat_works_when_optional_lesson_fields_are_blank(env):
+    """Blank visual support used to crash the typed and fallback tutor, so the learner got no reply."""
+    lesson = first_lesson(env)
+    assert lesson.days[0].visual_support is None
+    response = env.client.post('/api/lessons/chat-guidance', json={'child_id': env.child.id, 'lesson_id': lesson.id, 'day_number': 1,
+                                                                 'current_tab': 0})
+    assert response.status_code == 200 and response.json()['tutor_reply']

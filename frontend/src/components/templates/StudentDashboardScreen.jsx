@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import SubjectProgressRow from '../molecules/SubjectProgressRow';
 import { useStudentDashboard } from '../../hooks/useStudentDashboard';
 import { bibleSubjectsOnly } from '../../utils/programmeRouting';
+import TodayPlan from '../organisms/TodayPlan';
 import LessonSelection from '../organisms/LessonSelection';
 
 export default function StudentDashboardScreen({ child, onStartLesson, onStartQuiz, onViewPortfolio, onBackToParent, bibleStudy = false }) {
@@ -78,9 +79,10 @@ export default function StudentDashboardScreen({ child, onStartLesson, onStartQu
         </div>
       </div>
 
+      {!bibleStudy && <TodayPlan key={`today${effectiveChildId}`} childId={effectiveChildId} onStartLesson={onStartLesson} />}
       {!bibleStudy && <LessonSelection key={effectiveChildId} childId={effectiveChildId} onStartLesson={onStartLesson} />}
       <div className="grid-2" style={{ marginBottom: 20 }}>
-        <div className="card pad">
+        {bibleStudy && <div className="card pad">
           <div className="card-head"><h3>📅 Today's Lesson</h3></div>
           {today_lesson ? (
             <>
@@ -118,7 +120,7 @@ export default function StudentDashboardScreen({ child, onStartLesson, onStartQu
               <p style={{ fontSize: 13, marginTop: 4 }}>Great job! Check your portfolio to review your work.</p>
             </div>
           )}
-        </div>
+        </div>}
 
         <div className="card pad">
           <div className="card-head"><h3>My Progress</h3></div>

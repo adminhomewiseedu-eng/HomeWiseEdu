@@ -2,8 +2,13 @@ const now = () => (typeof performance !== 'undefined' ? performance.now() : Date
 const shortId = (value) => value ? `${String(value).slice(0, 8)}…` : null;
 
 export class RealtimeClassroom {
-  constructor(handlers = {}) {
+  constructor(handlers = {}, { micMode = 'auto', turnDetection = {} } = {}) {
     this.handlers = handlers;
+    this.micMode = micMode;
+    this.turnDetection = turnDetection;
+    this.muted = false;
+    this.talking = false;
+    this.tutorSpeaking = false;
     this.pc = null;
     this.dc = null;
     this.stream = null;
@@ -83,14 +88,14 @@ export class RealtimeClassroom {
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
-        // Realtime applies its own far-field noise reduction. Applying the
-        // browser filter as well can erase quiet or developing voices.
-        noiseSuppression: false,
+        // Families reported household noise starting turns, even on headphones.
+        noiseSuppression: true,
         autoGainControl: true,
         channelCount: 1,
       },
     });
     this.stream.getAudioTracks().forEach((track) => this.pc.addTrack(track, this.stream));
+    this.applyMicrophone();
 
     this.dc = this.pc.createDataChannel('oai-events');
     this.dc.addEventListener('message', (event) => {
@@ -184,6 +189,7 @@ export class RealtimeClassroom {
       this.responseTranscript += event.delta || '';
       const state = this.responseStates.get(event.response_id);
       if (state) state.transcript += event.delta || '';
+      this.handlers.onTutorCaption?.(state ? state.transcript : this.responseTranscript);
       return;
     }
     if (event.type === 'response.output_audio_transcript.done') {
@@ -212,6 +218,11 @@ export class RealtimeClassroom {
       }
       return;
     }
+    if (event.type === 'output_audio_buffer.started') {
+      this.setTutorSpeaking(true);
+      this.handlers.onTutorSpeaking?.();
+      return;
+    }
     if (event.type === 'response.output_audio.done' || event.type === 'response.audio.done') {
       const state = this.responseStates.get(event.response_id);
       if (state) state.audioProduced = true;
@@ -221,6 +232,7 @@ export class RealtimeClassroom {
     if (event.type === 'output_audio_buffer.stopped') {
       this.trace('output_audio_buffer.stopped', { responseId: shortId(event.response_id) });
       this.mark('output_audio_buffer_stopped');
+      this.setTutorSpeaking(false);
       let state = this.responseStates.get(event.response_id);
       let responseId = event.response_id;
       if (!state && !event.response_id) {
@@ -238,6 +250,7 @@ export class RealtimeClassroom {
     }
     if (event.type === 'output_audio_buffer.cleared') {
       this.mark('output_audio_buffer_cleared');
+      this.setTutorSpeaking(false);
       for (const [responseId, state] of this.responseStates.entries()) {
         if (!state.settled && (state.hadAudio || state.audioProduced) && !state.audioStopped) {
           state.interrupted = true;
@@ -346,6 +359,7 @@ export class RealtimeClassroom {
     }
     this.handlers.onTutorDone?.({
       completed,
+      interrupted: Boolean(state.interrupted) || response?.status === 'cancelled',
       status: response?.status,
       transcript: String(state.transcript || '').trim(),
       hadAudio: Boolean(state.hadAudio),
@@ -440,8 +454,59 @@ export class RealtimeClassroom {
     });
   }
 
+  // One place decides whether the microphone is open.
+  // tap: only while the learner is talking. noisy: closed while Ms Ade speaks, so her
+  // own voice and the room cannot cut her off. auto: open.
+  applyMicrophone() {
+    const open = !this.muted && (
+      this.micMode === 'tap' ? this.talking
+        : this.micMode === 'noisy' ? !this.tutorSpeaking || this.talking
+          : true
+    );
+    this.stream?.getAudioTracks().forEach((track) => { track.enabled = open; });
+    return open;
+  }
+
   setMuted(muted) {
-    this.stream?.getAudioTracks().forEach((track) => { track.enabled = !muted; });
+    this.muted = muted;
+    this.applyMicrophone();
+  }
+
+  setTutorSpeaking(speaking) {
+    this.tutorSpeaking = speaking;
+    this.applyMicrophone();
+  }
+
+  setTalking(talking) {
+    this.talking = talking;
+    this.applyMicrophone();
+  }
+
+  setMicMode(mode) {
+    this.micMode = mode;
+    this.talking = false;
+    this.applyMicrophone();
+    const turnDetection = this.turnDetection?.[mode];
+    if (turnDetection) {
+      this.send({ type: 'session.update', session: { type: 'realtime', audio: { input: { turn_detection: turnDetection } } } });
+    }
+  }
+
+  // Adds a typed learner message. The caller decides which response follows.
+  addUserText(text) {
+    return this.send({
+      type: 'conversation.item.create',
+      item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+    });
+  }
+
+  // Stops current speech only when there is some, so no needless provider error is raised.
+  silence() {
+    if (!this.hasActiveResponse() && !this.tutorSpeaking) return false;
+    if (this.hasActiveResponse()) this.cancelResponse();
+    this.send({ type: 'output_audio_buffer.clear' });
+    this.setTutorSpeaking(false);
+    return true;
   }
 
   cancelResponse() {

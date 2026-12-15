@@ -4,6 +4,7 @@ import ParentLeftCol from '../molecules/ParentLeftCol';
 import ParentRightCol from '../molecules/ParentRightCol';
 import { useParentDashboard } from '../../hooks/useParentDashboard';
 import EditChildModal from '../organisms/EditChildModal';
+import StudyPlanEditor from '../organisms/StudyPlanEditor';
 import LessonSelection from '../organisms/LessonSelection';
 
 const CHILD_COLORS = [
@@ -17,6 +18,7 @@ export default function ParentDashboardScreen({ parentId, onSelectChild, onAddCh
   const { data, loading, error, recStates, handleRecommendation, refetch } = useParentDashboard(parentId);
   const [editingChild, setEditingChild] = useState(null);
   const [planningChild, setPlanningChild] = useState('');
+  const [planRevision, setPlanRevision] = useState(0);
 
   if (loading) {
     return <div className="wrap pad" style={{ textAlign: 'center', padding: '100px 0' }}><h2>Loading dashboard...</h2></div>;
@@ -78,7 +80,8 @@ export default function ParentDashboardScreen({ parentId, onSelectChild, onAddCh
 
       {children.length > 0 && !bibleStudy && <div className="lesson-plan-parent">
         <label>Plan learning for<select value={planningChild} onChange={e => setPlanningChild(e.target.value)}><option value="">Choose a child</option>{children.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
-        {planningChild && <LessonSelection key={planningChild} childId={Number(planningChild)} planning />}
+        {planningChild && <StudyPlanEditor key={`plan${planningChild}`} childId={Number(planningChild)} onSaved={() => setPlanRevision((n) => n + 1)} />}
+        {planningChild && <LessonSelection key={`${planningChild}:${planRevision}`} childId={Number(planningChild)} planning />}
       </div>}
       {children.length > 0 && !bibleStudy && (
         <div className="grid-3" style={{ marginBottom: 56 }}>

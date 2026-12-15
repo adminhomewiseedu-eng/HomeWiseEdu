@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { buildLessonNotes } from '../../utils/lessonNotes';
 
 const asList = (value) => Array.isArray(value) ? value.filter(Boolean) : value ? [value] : [];
@@ -11,7 +11,12 @@ function Section({ label, icon, tone = '', children }) {
   </section>;
 }
 
-export default function LessonDocView({ lesson, levelLabel = 'Reception', dayNumber = 1, activityType = 'Explore', onProceedToQuiz, practiceReady = false, conversationMessages = [] }) {
+export default function LessonDocView({ lesson, levelLabel = 'Reception', dayNumber = 1, activityType = 'Explore', onProceedToQuiz, practiceReady = false, conversationMessages = [], onDownload, studySection = null }) {
+  const [pdfState, setPdfState] = useState('');
+  const download = async () => {
+    setPdfState('busy');
+    try { await onDownload('notes'); setPdfState(''); } catch (_) { setPdfState('error'); }
+  };
   if (!lesson) return null;
 
   const activeDay = lesson.days?.find((day) => Number(day.day_number) === Number(dayNumber)) || lesson.days?.[0] || {};
@@ -40,6 +45,8 @@ export default function LessonDocView({ lesson, levelLabel = 'Reception', dayNum
       <h1 className="doc-page-title">{lesson.title}</h1>
       <div className="doc-page-topic">{lesson.topic || activeDay.title || lesson.title}</div>
       <div className="doc-day-strip"><span>Day {dayNumber}</span><span>{activityType}</span><span>{activeDay.estimated_duration || 'Guided lesson'}</span></div>
+      {onDownload && <button className="doc-pdf-btn" onClick={download} disabled={pdfState === 'busy'}>{pdfState === 'busy' ? 'Preparing your PDF…' : 'Download lesson notes (PDF)'}</button>}
+      {pdfState === 'error' && <p role="alert" className="doc-pdf-error">The PDF could not be prepared. Please try again.</p>}
     </header>
 
     <div className="doc-page-body">
@@ -94,9 +101,13 @@ export default function LessonDocView({ lesson, levelLabel = 'Reception', dayNum
         {scripture.length > 0 && <Section label="Bible Connection" icon="✝️" tone="scripture"><div className="doc-reading-copy compact">{scripture.map((text, i) => <p key={i}>{text}</p>)}</div></Section>}
       </div>}
 
-      {recommendations.length > 0 && <Section label="Reading Recommendation" icon="📚" tone="reading"><p className="doc-compact-copy">{recommendations.join(' · ')}</p></Section>}
+      {/^https:\/\//i.test(activeDay.video_url || '') && <Section label="Watch" icon="🎬"><p className="doc-compact-copy"><a href={activeDay.video_url} target="_blank" rel="noopener noreferrer">Open the lesson video</a></p></Section>}
+
+      {!studySection && recommendations.length > 0 && <Section label="Reading Recommendation" icon="📚" tone="reading"><p className="doc-compact-copy">{recommendations.join(' · ')}</p></Section>}
 
       <Section label="Lesson Summary" icon="📝" tone="summary"><p className="doc-compact-copy">{notes.lessonSummary || `Today we are learning ${lesson.topic || lesson.title}. Keep the key idea in mind as you explain your thinking, practise with Ms Ade, and apply it independently.`}</p></Section>
+
+      {studySection}
 
       {onProceedToQuiz && <div className="doc-quiz-cta-box">
         <div><strong>{practiceReady ? 'Lesson discussion complete' : 'Keep learning with Ms Ade'}</strong><p>{practiceReady ? 'Your practice quiz is ready.' : 'The quiz unlocks after the guided lesson and mastery check.'}</p></div>

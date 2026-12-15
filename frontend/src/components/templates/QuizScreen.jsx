@@ -4,7 +4,7 @@ import { lessonAPI, curriculumAPI } from '../../services/api';
 import { speechService } from '../../services/speech';
 import { advanceAfterFeedback } from '../../utils/voiceFlow';
 
-export default function QuizScreen({ lesson, lessonId, dayNumber = 1, child, onExit, onQuizComplete }) {
+export default function QuizScreen({ lesson, lessonId, dayNumber = 1, child, onExit, onQuizComplete, onNoQuiz }) {
   const [activeLesson, setActiveLesson] = useState(lesson || null);
   const effectiveLessonId = lessonId || lesson?.id || 1;
   const studentName = child?.name || 'Student';
@@ -18,6 +18,7 @@ export default function QuizScreen({ lesson, lessonId, dayNumber = 1, child, onE
   const [voiceFeedbackStatus, setVoiceFeedbackStatus] = useState('Cheering you on! 🌟');
   const [quizQuestions, setQuizQuestions] = useState([]);
   const [loadError, setLoadError] = useState('');
+  const [noQuiz, setNoQuiz] = useState(false);
   const [isLoadingQuiz, setIsLoadingQuiz] = useState(true);
   const [submitError, setSubmitError] = useState('');
 
@@ -58,10 +59,13 @@ export default function QuizScreen({ lesson, lessonId, dayNumber = 1, child, onE
         if (!isMountedRef.current) return;
         const loadedQuestions = Array.isArray(res.data) ? res.data : [];
         setQuizQuestions(loadedQuestions);
-        if (!loadedQuestions.length) setLoadError('No reviewed quiz is configured for this lesson.');
+        if (!loadedQuestions.length) { setNoQuiz(true); setLoadError('No quiz yet'); }
       })
       .catch((err) => {
-        if (isMountedRef.current) setLoadError(err.response?.data?.detail || 'Practice quiz is not ready yet.');
+        if (!isMountedRef.current) return;
+        const detail = err.response?.data?.detail;
+        setNoQuiz(detail === 'No reviewed quiz is configured for this lesson');
+        setLoadError(detail || 'Practice quiz is not ready yet.');
       })
       .finally(() => {
         if (isMountedRef.current) setIsLoadingQuiz(false);
@@ -110,7 +114,9 @@ export default function QuizScreen({ lesson, lessonId, dayNumber = 1, child, onE
     return (
       <div style={{ height: '100vh', background: '#FAF7FD', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--plum)' }}>
         <div style={{ textAlign: 'center' }}>
-          <h2>{isLoadingQuiz ? 'Loading quiz assessment...' : (loadError || 'No quiz questions are available.')}</h2>
+          <h2>{isLoadingQuiz ? 'Loading quiz assessment...' : noQuiz ? 'This lesson has no quiz yet' : (loadError || 'No quiz questions are available.')}</h2>
+          {noQuiz && <p style={{ margin: '10px 0 18px' }}>Show what you learned by handing in a piece of work instead.</p>}
+          {noQuiz && onNoQuiz && <button className="btn btn-grape" style={{ marginBottom: 12 }} onClick={onNoQuiz}>Hand in my work</button>}
           {!isLoadingQuiz && <button className="quiz-submit" onClick={onExit}>Back to Dashboard</button>}
         </div>
       </div>

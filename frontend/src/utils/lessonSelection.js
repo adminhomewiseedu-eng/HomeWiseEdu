@@ -1,6 +1,11 @@
+// The authored week when there is one, otherwise the lesson's place in the year plan.
+export function lessonWeek(session) {
+  return session.curriculum_week ?? session.week ?? null;
+}
+
 export function filterSessions(sessions, subject = '', week = '', unit = '') {
   return sessions.filter(s => (!subject || String(s.subject_id) === subject) &&
-    (!week || (week === 'unknown' ? s.curriculum_week == null : String(s.curriculum_week) === week)) &&
+    (!week || (week === 'unknown' ? lessonWeek(s) == null : String(lessonWeek(s)) === week)) &&
     (!unit || String(s.unit_id) === unit));
 }
 
