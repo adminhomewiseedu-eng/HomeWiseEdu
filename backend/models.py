@@ -100,6 +100,8 @@ class Child(Base):
     profile_image_name = Column(String, nullable=True)
     xp = Column(Integer, default=0)
     streak_days = Column(Integer, default=1)
+    lesson_minutes = Column(Integer, default=30, server_default="30", nullable=False)  # parent-set lesson length
+    start_week = Column(Integer, nullable=True)  # curriculum week the family wants to start from
     active = Column(Boolean, default=True)
     last_active_date = Column(DateTime, default=datetime.datetime.utcnow)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
@@ -268,6 +270,8 @@ class LessonSession(Base):
     is_completed = Column(Boolean, default=False)
     started_at = Column(DateTime, default=datetime.datetime.utcnow)
     last_active_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+    active_seconds = Column(Integer, default=0, server_default="0", nullable=False)  # excludes paused time
+    last_heartbeat_at = Column(DateTime, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("child_id", "lesson_id", "day_number", name="uq_lesson_session_child_lesson_day"),
@@ -275,6 +279,49 @@ class LessonSession(Base):
 
     child = relationship("Child", back_populates="sessions")
     lesson = relationship("Lesson", back_populates="sessions")
+
+
+class StudySchedule(Base):
+    """Which subjects a child studies on each weekday (0 = Monday)."""
+    __tablename__ = "study_schedule"
+
+    id = Column(Integer, primary_key=True)
+    child_id = Column(Integer, ForeignKey("children.id", ondelete="CASCADE"), nullable=False, index=True)
+    subject_id = Column(Integer, ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False)
+    weekday = Column(Integer, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("child_id", "weekday", "subject_id", name="uq_study_schedule_slot"),
+        CheckConstraint("weekday >= 0 AND weekday <= 6", name="ck_study_schedule_weekday"),
+    )
+
+
+class LessonMaterial(Base):
+    """Generated activity and reading for one lesson day, shared by every child who takes it."""
+    __tablename__ = "lesson_materials"
+
+    id = Column(Integer, primary_key=True)
+    lesson_id = Column(Integer, ForeignKey("lessons.id", ondelete="CASCADE"), nullable=False)
+    day_number = Column(Integer, nullable=False)
+    content = Column(JSON, nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, nullable=False)
+
+    __table_args__ = (UniqueConstraint("lesson_id", "day_number", name="uq_lesson_materials_day"),)
+
+
+class StudyChat(Base):
+    """One child's written discussion about a lesson's activity or recommended reading."""
+    __tablename__ = "study_chats"
+
+    id = Column(Integer, primary_key=True)
+    child_id = Column(Integer, ForeignKey("children.id", ondelete="CASCADE"), nullable=False)
+    lesson_id = Column(Integer, ForeignKey("lessons.id", ondelete="CASCADE"), nullable=False)
+    day_number = Column(Integer, nullable=False)
+    kind = Column(String(20), nullable=False)
+    messages = Column(JSON, default=list, nullable=False)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow, nullable=False)
+
+    __table_args__ = (UniqueConstraint("child_id", "lesson_id", "day_number", "kind", name="uq_study_chat"),)
 
 
 class QuizQuestion(Base):

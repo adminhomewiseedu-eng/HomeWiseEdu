@@ -5,7 +5,7 @@ import logging
 import httpx
 from fastapi import APIRouter, HTTPException, Depends, Response
 from pydantic import BaseModel
-from typing import Optional
+from typing import Literal, Optional
 from sqlalchemy.orm import Session
 from ..config import settings
 from ..database import get_db
@@ -31,6 +31,17 @@ class RealtimeSessionRequest(BaseModel):
     child_id: int
     lesson_id: int
     day_number: int = 1
+    # auto: normal room. noisy: only clear, close speech counts and the tutor is never cut
+    # off by sound. tap: the browser opens the microphone only while the learner wants to talk.
+    mic_mode: Literal["auto", "noisy", "tap"] = "auto"
+
+
+MIC_PROFILES = {
+    # A higher threshold needs louder, clearer speech before a turn starts.
+    "auto": {"noise": "near_field", "threshold": 0.72, "silence_ms": 900, "interrupt": True},
+    "noisy": {"noise": "near_field", "threshold": 0.88, "silence_ms": 1000, "interrupt": False},
+    "tap": {"noise": "near_field", "threshold": 0.5, "silence_ms": 900, "interrupt": True},
+}
 
 
 def _realtime_classroom_instructions(child, lesson, active_day, state) -> str:
@@ -55,6 +66,8 @@ def _realtime_classroom_instructions(child, lesson, active_day, state) -> str:
         "voice classroom. Speak natural UK English only for the entire session. Never switch language, "
         "translate, imitate another language, or mirror a language inferred from unclear audio. If speech is "
         "unclear, ask the learner to repeat it in English while remaining in English yourself. "
+        "The learner may also type; treat typed text exactly like speech. Ignore coughs, background voices, music and "
+        "household noise: never react to them, and simply carry on with the current point. "
         "STRUCTURED_CURRICULUM is authoritative. Follow its teaching_script as the "
         "primary teaching sequence, in order, and use its objectives, key_concept, worked_example_seeds, "
         "and real_world_context to support that sequence. Do not replace the teaching_script with a generic "
@@ -85,7 +98,7 @@ def _realtime_classroom_instructions(child, lesson, active_day, state) -> str:
         "If the learner repeats the same phrase while waiting, acknowledge it once and answer immediately. "
         "Respond directly and immediately to "
         "repeats, clarifications, acknowledgements, and interruptions without changing the task. When the "
-        "authoritative phase is UNDERSTANDING_CHECK, GUIDED_PRACTICE, APPLICATION, or MASTERY_CHECK, "
+        "authoritative phase is UNDERSTANDING_CHECK, GUIDED_PRACTICE, APPLICATION, MASTERY_CHECK, EXTENDED_PRACTICE, or NOTES_REVIEW, "
         "you MUST call submit_academic_response for any substantive learner answer before giving correctness "
         "feedback. Never call submit_academic_response during GREETING, TEACHING, WORKED_EXAMPLE_1, "
         "WORKED_EXAMPLE_2, WORKED_EXAMPLE_3, or LESSON_SUMMARY; respond conversationally during those phases. "
@@ -125,6 +138,7 @@ async def create_realtime_session(
     authoritative_state = lesson_session.pedagogical_state if lesson_session else None
     base_instructions = _realtime_classroom_instructions(child, lesson, active_day, authoritative_state)
 
+    mic = MIC_PROFILES[req.mic_mode]
     safety_id = hashlib.sha256(f"homewiseedu:{current_user.id}".encode()).hexdigest()
     session = {
         "type": "realtime",
@@ -151,17 +165,16 @@ async def create_realtime_session(
         "audio": {
             "input": {
                 "transcription": {"model": "gpt-4o-mini-transcribe", "language": "en"},
-                # Laptop microphones normally capture a learner from farther
-                # away than a headset. Preserve that speech before VAD runs.
-                "noise_reduction": {"type": "far_field"},
+                "noise_reduction": {"type": mic["noise"]},
+                # Volume-based turn detection: unlike semantic detection it has a
+                # threshold, so household noise does not start a turn.
                 "turn_detection": {
-                    "type": "semantic_vad",
-                    # Realtime can infer whether the learner's sentence is
-                    # complete. Prefer a prompt handoff over the 2-3 second
-                    # pause produced by medium eagerness.
-                    "eagerness": "high",
+                    "type": "server_vad",
+                    "threshold": mic["threshold"],
+                    "prefix_padding_ms": 300,
+                    "silence_duration_ms": mic["silence_ms"],
                     "create_response": True,
-                    "interrupt_response": True,
+                    "interrupt_response": mic["interrupt"],
                 },
             },
             "output": {"voice": settings.OPENAI_REALTIME_VOICE, "speed": 0.88},

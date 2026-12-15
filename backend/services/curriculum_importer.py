@@ -6,7 +6,7 @@ from typing import Any, Dict, List
 
 from sqlalchemy.orm import Session
 
-from ..models import (AIInteraction, LearningEvidence, Lesson, LessonDay, LessonSession,
+from ..models import (AIInteraction, LearningEvidence, Lesson, LessonDay, LessonMaterial, LessonSession,
                       QuizAttempt, StudentProgress, Subject, Unit)
 
 REQUIRED_COLUMNS = {"subject", "level", "unitname", "subtopic", "lessonnumber", "lessontitle",
@@ -247,6 +247,8 @@ def import_curriculum_csv_data(csv_text_or_file: str, db: Session) -> Dict[str, 
                 lesson.quiz_review_required = True
                 flagged_lessons.add(lesson.id)
         touched_lessons.add(lesson.id)
+        # Activities and reading are generated from this content, so let them be rebuilt.
+        db.query(LessonMaterial).filter(LessonMaterial.lesson_id == lesson.id).delete(synchronize_session=False)
         # Missing/blank metadata never guesses or erases a previously authored week.
         if row["_week"] is not None:
             lesson.curriculum_week = row["_week"]

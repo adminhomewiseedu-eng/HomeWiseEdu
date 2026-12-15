@@ -25,9 +25,11 @@ def eligible_session(db, user, child_id, lesson_id, day_number):
 def lesson_options(db, user, child_id):
     child = homeschool_child(db, user, child_id)
     subjects = db.query(ChildSubject.subject_id).filter_by(child_id=child.id)
-    lessons = db.query(Lesson).join(Unit).filter(
-        Unit.subject_id.in_(subjects), Lesson.level == child.level, Lesson.archived.is_(False)
-    ).order_by(Unit.subject_id, Unit.order_num, Lesson.order_num, Lesson.id).all()
+    # One query set for the whole level. Loading each lesson separately made this
+    # time out once the full curriculum (20,000+ lessons) was published.
+    from .study_plan import load_level_lessons, week_numbers
+    lessons = load_level_lessons(db, child.level, [row[0] for row in subjects])
+    weeks = week_numbers(lessons)
     progress = {(p.lesson_id, p.day_number): p for p in db.query(StudentProgress).filter_by(child_id=child.id)}
     sessions = {(s.lesson_id, s.day_number): s for s in db.query(LessonSession).filter_by(child_id=child.id)}
     result = []
@@ -43,7 +45,7 @@ def lesson_options(db, user, child_id):
                 "title": lesson.title, "session_title": day.title, "activity_type": day.activity_type,
                 "subject_id": lesson.unit.subject_id, "subject": lesson.unit.subject.title,
                 "icon": lesson.unit.subject.icon, "unit_id": lesson.unit_id, "unit": lesson.unit.title, "level": lesson.level,
-                "curriculum_week": lesson.curriculum_week, "lesson_number": lesson.order_num,
+                "curriculum_week": lesson.curriculum_week, "week": weeks[lesson.id], "lesson_number": lesson.order_num,
                 "status": progress[key].status if key in progress else ("in_progress" if session else "not_started"),
                 "practice_ready": bool(state.get("practice_ready") or state.get("current_phase") == "PRACTICE_READY"),
             })

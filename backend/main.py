@@ -8,10 +8,10 @@ from sqlalchemy import text
 
 from .config import settings
 from .database import Base, SessionLocal, engine, ensure_db_schema
-from .routers import admin, auth, curriculum, evidence, lessons, parent, reports, student, voice
+from .routers import admin, auth, curriculum, evidence, lessons, parent, reports, student, study, voice
 
 logger = logging.getLogger(__name__)
-MIGRATION_HEAD = "0014_lesson_assignments"
+MIGRATION_HEAD = "0015_learning_schedule"
 
 if not settings.is_production and settings.AUTO_INIT_DB:
     Base.metadata.create_all(bind=engine)
@@ -31,7 +31,7 @@ app.add_middleware(
 app.mount("/uploads/audio", StaticFiles(directory=settings.TTS_CACHE_DIR), name="audio")
 
 for router in (auth.router, curriculum.router, lessons.router, evidence.router, parent.router,
-               student.router, admin.router, voice.router, reports.router):
+               student.router, admin.router, voice.router, reports.router, study.router):
     app.include_router(router)
 
 

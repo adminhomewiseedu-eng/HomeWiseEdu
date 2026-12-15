@@ -3,7 +3,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from typing import List, Optional, Dict, Any
 from ..database import get_db
-from ..models import (Subject, Unit, Lesson, LessonDay, LessonAssignment, QuizQuestion, QuizAttempt,
+from ..models import (Subject, Unit, Lesson, LessonDay, LessonAssignment, LessonMaterial, StudyChat, QuizQuestion, QuizAttempt,
                       StudentProgress, LessonSession, LearningEvidence, AIInteraction)
 from ..schemas import SubjectOut, LessonDetailOut, LessonDayOut
 from ..models import User
@@ -178,6 +178,7 @@ def update_lesson_day(day_id: int, payload: LessonDayUpdate, db: Session = Depen
         day.lesson.quiz_review_required = True
     for field, value in changes.items():
         setattr(day, field, value)
+    db.query(LessonMaterial).filter(LessonMaterial.lesson_id == day.lesson_id).delete(synchronize_session=False)
     db.commit()
     db.refresh(day)
     return day
@@ -190,6 +191,7 @@ def _lesson_dependency_counts(db: Session, lesson_id: int) -> Dict[str, int]:
         "lesson_sessions": db.query(LessonSession).filter(LessonSession.lesson_id == lesson_id).count(),
         "learning_evidence": db.query(LearningEvidence).filter(LearningEvidence.lesson_id == lesson_id).count(),
         "ai_interactions": db.query(AIInteraction).filter(AIInteraction.lesson_id == lesson_id).count(),
+        "study_chats": db.query(StudyChat).filter(StudyChat.lesson_id == lesson_id).count(),
         "quiz_attempts": db.query(QuizAttempt).filter(QuizAttempt.lesson_id == lesson_id).count(),
     }
 

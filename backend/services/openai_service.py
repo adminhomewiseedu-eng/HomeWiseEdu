@@ -252,13 +252,38 @@ def clean_spoken_tutor_output(text: str) -> str:
     cleaned = " ".join(lines)
     return cleaned.strip()
 
+def _curriculum_fallback_reply(student_name: str, context: Dict[str, Any], state: Dict[str, Any]) -> str:
+    """Keeps the class moving from stored curriculum if the AI service is unavailable."""
+    phase = state.get("current_phase", "")
+    if phase == "TEACHING" and context.get("key_concept"):
+        return str(context["key_concept"])[:900]
+    if phase.startswith("WORKED_EXAMPLE_"):
+        examples, position = context.get("examples") or [], int(phase[-1]) - 1
+        if position < len(examples):
+            item = examples[position]
+            if isinstance(item, dict):
+                steps = item.get("steps") or item.get("explanation") or []
+                parts = [item.get("question") or item.get("q") or "", *(steps if isinstance(steps, list) else [steps]),
+                         f"The answer is {item['answer']}." if item.get("answer") else ""]
+                item = " ".join(str(p) for p in parts if p)
+            return f"Here is example {position + 1}. {item}"
+    if state.get("active_question"):
+        return f"Have a go at this one, {student_name}: {state['active_question']}"
+    if phase == "NOTES_REVIEW":
+        return "Please read your lesson notes again. When you are ready, can you tell me in your own words what today's lesson was about?"
+    if phase in {"LESSON_SUMMARY", "PRACTICE_READY"}:
+        return f"Well done, {student_name}. Today you studied {context.get('lesson_topic', 'our lesson')}."
+    return f"Can you tell me one important thing about {context.get('lesson_topic', 'our lesson')}, {student_name}?"
+
+
 async def get_tutor_response(
     student_name: str,
     context: Dict[str, Any],
     user_prompt: Optional[str] = None,
     history: Optional[List[Dict[str, str]]] = None,
     pedagogical_state: Optional[Dict[str, Any]] = None,
-    eval_result: Optional[Dict[str, Any]] = None
+    eval_result: Optional[Dict[str, Any]] = None,
+    question_directive: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Conversational AI Tutor (Ms. Ade) governed by backend authoritative pedagogical state.
@@ -370,10 +395,26 @@ async def get_tutor_response(
             phase_directive += "INSTRUCTION: Phase is APPLICATION. Transition naturally with: 'Now let's use this in a real situation.' Ask the student to apply the concept in a changed or real-world context."
         elif current_phase == "MASTERY_CHECK":
             phase_directive += "INSTRUCTION: Phase is MASTERY_CHECK. Transition naturally with: 'Here is one for you to solve on your own.' Present the independent check problem. Require evidence."
+        elif current_phase == "EXTENDED_PRACTICE":
+            phase_directive += "INSTRUCTION: Phase is EXTENDED_PRACTICE. Keep the learner practising with ONE question, then STOP."
+        elif current_phase == "NOTES_REVIEW":
+            phase_directive += "INSTRUCTION: Phase is NOTES_REVIEW. The learner re-reads the lesson notes and summarises them."
         elif current_phase == "LESSON_SUMMARY":
             phase_directive += "INSTRUCTION: Phase is LESSON_SUMMARY. Summarize what the student learned today. Reinforce the key takeaway and character/scripture connection. Do NOT ask any new academic questions. Yield the mic."
         elif current_phase == "PRACTICE_READY" and practice_ready:
             phase_directive += "INSTRUCTION: The backend has confirmed practice_ready = True. Conclude the lesson, praise the student warmly, and invite them to click 'Start Practice Quiz'. Do NOT ask any new questions."
+
+        examples_list = exs if isinstance(exs, list) else []
+        if current_phase.startswith("WORKED_EXAMPLE_") and not is_repeat:
+            position = int(current_phase[-1]) - 1
+            if position < len(examples_list):
+                phase_directive += f" Use exactly this example: {json.dumps(examples_list[position], ensure_ascii=False)[:1200]}"
+        if question_directive and not is_repeat:
+            phase_directive += f"\nQUESTION DIRECTIVE (takes priority): {question_directive}"
+        if context.get("target_seconds"):
+            left = max(0, context["target_seconds"] - context.get("elapsed_seconds", 0)) // 60
+            phase_directive += f"\nThe lesson is {context['target_seconds'] // 60} minutes long with about {left} minutes left."
+        phase_directive += "\nNever repeat an explanation, example or question already given unless the learner asks."
 
         messages.append({"role": "system", "content": phase_directive})
 
@@ -411,7 +452,10 @@ async def get_tutor_response(
         max_turn_tokens = 70 # Short greeting turn
     else:
         user_query = user_prompt.strip()
-        max_turn_tokens = 150 # Max 2-4 short sentences
+        # Teaching turns need room for the whole idea; checkpoints stay short.
+        teaching = (pedagogical_state or {}).get("current_phase") in {
+            "TEACHING", "WORKED_EXAMPLE_1", "WORKED_EXAMPLE_2", "WORKED_EXAMPLE_3", "LESSON_SUMMARY"}
+        max_turn_tokens = 340 if teaching else 200
 
     messages.append({"role": "user", "content": user_query})
 
@@ -425,8 +469,7 @@ async def get_tutor_response(
         if is_opening_turn:
             ai_reply = f"Hello {student_name}! It is wonderful to learn with you today. How are you feeling today?"
         else:
-            topic = context.get('lesson_topic', 'our lesson')
-            ai_reply = f"That is a great thought, {student_name}! Looking at our lesson on {topic}, what stands out most to you?"
+            ai_reply = _curriculum_fallback_reply(student_name, context, pedagogical_state or {})
 
     # Clean speech text for TTS
     speech_clean = clean_spoken_tutor_output(ai_reply)
@@ -480,6 +523,7 @@ async def evaluate_academic_response(
         f"2. SELF-CORRECTION HANDLING: If the student made an initial slip but explicitly corrected themselves (e.g. 'one over three... one over two, sorry' or 'three-fourths, sorry I mean two-fourths'), evaluate their FINAL intended answer ('one-half' / 'two-fourths') as CORRECT. Explicitly state that the student self-corrected in 'reason'.\n"
         f"3. An uncorrected incorrect answer (e.g. answering '3/4' to 'What fraction is equivalent to 1/2?') MUST receive result='incorrect' and can_advance=false.\n"
         f"4. In GUIDED_PRACTICE, a valid partial step or guided attempt can receive can_advance=true if accurate.\n"
+        f"5a. In NOTES_REVIEW, the student is summarising the lesson. A reasonable summary in their own words is 'correct'; a thin one is 'partially_correct'.\n"
         f"5. In MASTERY_CHECK, the student must demonstrate genuine understanding of the key concept.\n"
         f"6. Return ONLY a valid JSON object matching the required schema."
     )

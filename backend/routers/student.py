@@ -71,17 +71,9 @@ def get_student_dashboard(
     completed_pairs = {(r.lesson_id, r.day_number) for r in completed_records}
 
     # 3. Dynamic "Today's Lesson": Multi-Day Sequence Resolver
-    available_lessons = (
-        db.query(Lesson)
-        .join(Unit, Lesson.unit_id == Unit.id)
-        .filter(
-            Lesson.level == student_level,
-            Lesson.archived.is_(False),
-            Unit.subject_id.in_(enrolled_subject_ids)
-        )
-        .order_by(Unit.order_num.asc(), Lesson.order_num.asc())
-        .all()
-    )
+    from ..services.study_plan import load_level_lessons
+    level_lessons = load_level_lessons(db, student_level, enrolled_subject_ids)
+    available_lessons = sorted(level_lessons, key=lambda item: (item.unit.order_num or 0, item.order_num or 0))
     available_lessons = [lesson for lesson in available_lessons if any(
         (day.status or "").lower() in {"active", "published"} for day in lesson.days
     ) or not lesson.days]
@@ -95,10 +87,7 @@ def get_student_dashboard(
 
     for l in available_lessons:
         # Check Days 1, 2, 3 in order
-        days = db.query(LessonDay).filter(
-            LessonDay.lesson_id == l.id,
-            LessonDay.status.in_(["active", "published"])
-        ).order_by(LessonDay.day_number.asc()).all()
+        days = [day for day in l.days if (day.status or "").lower() in PUBLISHED_STATUSES]
         if not days:
             # Fallback if days not yet seeded for this lesson
             if (l.id, 1) not in completed_pairs:
@@ -160,15 +149,7 @@ def get_student_dashboard(
     # 4. Subject Progress Breakdown based strictly on child's enrolled subjects
     progress_by_subject = []
     for subj in enrolled_subjects:
-        subj_lessons = (
-            db.query(Lesson)
-            .join(Unit, Lesson.unit_id == Unit.id)
-            .filter(Unit.subject_id == subj.id, Lesson.level == student_level, Lesson.archived.is_(False))
-            .all()
-        )
-        subj_lessons = [lesson for lesson in subj_lessons if any(
-            (day.status or "").lower() in {"active", "published"} for day in lesson.days
-        ) or not lesson.days]
+        subj_lessons = [lesson for lesson in available_lessons if lesson.unit.subject_id == subj.id]
         total_subj_lessons = len(subj_lessons)
         if total_subj_lessons > 0:
             subj_lesson_ids = {l.id for l in subj_lessons}

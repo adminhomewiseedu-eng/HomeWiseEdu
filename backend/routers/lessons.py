@@ -1,3 +1,4 @@
+import datetime
 import json
 import logging
 import re
@@ -41,6 +42,13 @@ REPEAT_OR_CLARIFICATION_PHRASES = {
     ]
 }
 
+ACKNOWLEDGEMENT_FILLER = {
+    "yes", "ok", "okay", "ready", "sure", "good", "fine", "yeah", "yep", "yup", "got", "alright", "sounds",
+    "understood", "it", "that", "to", "me", "im", "i", "am", "lets", "go", "all", "right", "thanks", "thank",
+    "you", "ms", "ade", "miss", "great", "please", "very", "now", "cool", "learn",
+}
+
+
 def is_acknowledgement(text: Optional[str]) -> bool:
     """Classifies whether a student utterance is a conversational acknowledgement rather than academic evidence."""
     if not text:
@@ -49,7 +57,10 @@ def is_acknowledgement(text: Optional[str]) -> bool:
     if clean in ACKNOWLEDGEMENT_PHRASES:
         return True
     words = clean.split()
-    if len(words) <= 4 and (
+    if not words:
+        return False
+    # "yes it is four" is an answer, not an acknowledgement: every word must be filler.
+    if len(words) <= 4 and all(word in ACKNOWLEDGEMENT_FILLER for word in words) and (
         words[0] in {"yes", "ok", "okay", "ready", "sure", "good", "fine", "yeah", "yep", "got", "alright", "sounds", "understood"}
         or clean in {"okay sounds good", "sounds good to me", "yes im ready", "yes i am ready", "sure lets go", "alright lets go", "im ready to learn", "i am ready to learn"}
     ):
@@ -60,11 +71,60 @@ def is_repeat_or_clarification(text: Optional[str]) -> bool:
     """Classifies whether a student utterance is asking to repeat or clarify instructions."""
     if not text:
         return False
-    clean = re.sub(r'[^\w\s]', '', text.strip().lower())
+    clean = " ".join(re.sub(r'[^\w\s]', '', text.strip().lower()).split())
+    # Long utterances are answers that merely contain a word such as "help" or "wait".
+    if len(clean.split()) > 12:
+        return False
     for phrase in REPEAT_OR_CLARIFICATION_PHRASES:
-        if phrase in clean:
+        if phrase in {"how many", "how much"}:
+            matched = clean.startswith(phrase)
+        elif phrase in {"help", "wait", "pause", "repeat", "pardon"}:
+            matched = clean == phrase or (len(clean.split()) <= 4 and re.search(rf"\b{phrase}\b", clean))
+        else:
+            matched = re.search(rf"\b{re.escape(phrase)}\b", clean)
+        if matched:
             return True
     return False
+
+MAX_ATTEMPTS_PER_QUESTION = 3
+NOTES_REVIEW_SECONDS = 5 * 60  # kept back for reading the notes, the summary and the goodbye
+
+
+def _remaining_seconds(context: Optional[Dict[str, Any]]) -> Optional[int]:
+    """Unpaused time left in the parent-set lesson, or None when the caller has no timer."""
+    target = (context or {}).get("target_seconds")
+    return None if not target else max(0, int(target) - int((context or {}).get("elapsed_seconds") or 0))
+
+
+def _clear_active_question(state: Dict[str, Any]) -> None:
+    asked = [q for q in state.get("asked_questions") or [] if q]
+    if state.get("active_question"):
+        asked.append(str(state["active_question"])[:300])
+    state["asked_questions"] = asked[-12:]
+    for key in ("active_question", "active_task", "active_expected_concept", "active_phase"):
+        state[key] = ""
+    state["question_attempts"] = 0
+
+
+def _phase_after_mastery(context: Optional[Dict[str, Any]]) -> str:
+    remaining = _remaining_seconds(context)
+    if remaining is None:
+        return "LESSON_SUMMARY"
+    return "EXTENDED_PRACTICE" if remaining > NOTES_REVIEW_SECONDS else "NOTES_REVIEW"
+
+
+def _record_failed_attempt(state: Dict[str, Any], eval_result: Optional[Dict[str, Any]]) -> None:
+    """After several tries, teach the answer and move to a fresh question instead of looping.
+
+    The phase does not change, so nothing is marked as understood without evidence.
+    """
+    if not eval_result or str(eval_result.get("reason", "")).startswith("Evaluation service offline"):
+        return
+    state["question_attempts"] = int(state.get("question_attempts") or 0) + 1
+    if state["question_attempts"] >= MAX_ATTEMPTS_PER_QUESTION and state.get("active_question"):
+        state["explain_question"] = state["active_question"]
+        _clear_active_question(state)
+
 
 def advance_pedagogical_state(
     current_state: Optional[Dict[str, Any]],
@@ -104,6 +164,7 @@ def advance_pedagogical_state(
         }
 
     phase = state.get("current_phase", "GREETING")
+    state.pop("explain_question", None)
 
     # Teacher-led content advances only after the current authoritative playback
     # reports completion with its server-issued delivery token.
@@ -129,6 +190,7 @@ def advance_pedagogical_state(
         elif phase == "LESSON_SUMMARY":
             state["practice_ready"] = True
             state["current_phase"] = "PRACTICE_READY"
+            state["completed_on"] = datetime.datetime.now(datetime.UTC).date().isoformat()
         state["worked_examples_delivered"] = delivered
         state["pending_delivery_token"] = ""
         state["pending_delivery_phase"] = ""
@@ -164,6 +226,7 @@ def advance_pedagogical_state(
             # Incorrect or unverified response -> keep in phase for remediation
             state["understanding_check_status"] = "needs_remediation"
             state["remediation_count"] = state.get("remediation_count", 0) + 1
+            _record_failed_attempt(state, eval_result)
 
     elif phase == "GUIDED_PRACTICE":
         if user_ack:
@@ -178,6 +241,7 @@ def advance_pedagogical_state(
         else:
             state["guided_practice_status"] = "in_progress"
             state["remediation_count"] = state.get("remediation_count", 0) + 1
+            _record_failed_attempt(state, eval_result)
 
     elif phase == "APPLICATION":
         if user_ack:
@@ -190,21 +254,52 @@ def advance_pedagogical_state(
         else:
             state["application_status"] = "in_progress"
             state["remediation_count"] = state.get("remediation_count", 0) + 1
+            _record_failed_attempt(state, eval_result)
 
     elif phase == "MASTERY_CHECK":
         if user_ack:
             state["mastery_status"] = "in_progress"
         elif evaluation_allows_advance(phase, eval_result):
-            # Real evidence demonstrated & verified -> advance to LESSON_SUMMARY (not immediately PRACTICE_READY)
+            # Real evidence demonstrated & verified. With a timed lesson, use the remaining
+            # time for more practice and a notes review before the summary.
             state["mastery_status"] = "mastered"
-            state["current_phase"] = "LESSON_SUMMARY"
+            state["current_phase"] = _phase_after_mastery(context)
         else:
             state["mastery_status"] = "in_progress"
             state["remediation_count"] = state.get("remediation_count", 0) + 1
+            _record_failed_attempt(state, eval_result)
+
+    elif phase == "EXTENDED_PRACTICE":
+        # Extra questions fill the lesson length the parent chose. Mastery is already
+        # recorded, so a second miss is explained and the class moves on.
+        if not user_ack and eval_result:
+            correct = evaluation_allows_advance(phase, eval_result)
+            attempts = int(state.get("question_attempts") or 0) + 1
+            state["question_attempts"] = attempts
+            if correct or attempts >= 2:
+                if not correct:
+                    state["explain_question"] = state.get("active_question") or ""
+                state["extended_rounds"] = int(state.get("extended_rounds") or 0) + 1
+                _clear_active_question(state)
+                state["current_phase"] = _phase_after_mastery(context)
+
+    elif phase == "NOTES_REVIEW":
+        # The learner reads the notes, then summarises them. One follow-up is allowed.
+        if not user_ack and eval_result:
+            attempts = int(state.get("question_attempts") or 0) + 1
+            state["question_attempts"] = attempts
+            if evaluation_allows_advance(phase, eval_result) or attempts >= 2:
+                state["notes_review_status"] = "passed" if evaluation_allows_advance(phase, eval_result) else "needs_review"
+                _clear_active_question(state)
+                state["current_phase"] = "LESSON_SUMMARY"
 
     elif phase == "PRACTICE_READY":
         state["practice_ready"] = True
 
+    if state["current_phase"] != phase and state.get("active_question"):
+        # Remember it so later checkpoints ask something new.
+        state["asked_questions"] = ([*(state.get("asked_questions") or []), str(state["active_question"])[:300]])[-12:]
+        state["question_attempts"] = 0
     return state
 
 
@@ -214,6 +309,8 @@ def evaluation_allows_advance(phase: str, eval_result: Optional[Dict[str, Any]])
         return False
     result = str(eval_result.get("result", "unclear")).lower()
     if result == "correct":
+        return True
+    if phase == "NOTES_REVIEW" and result == "partially_correct":
         return True
     if phase == "GUIDED_PRACTICE" and result == "partially_correct":
         return bool(eval_result.get("guided_contribution_sufficient", False))
@@ -230,7 +327,7 @@ def _extract_active_question(text: str) -> str:
 
 def populate_active_academic_state(state: Dict[str, Any], guidance: Dict[str, Any], context: Dict[str, Any]) -> None:
     phase = state.get("current_phase", "")
-    if phase not in {"UNDERSTANDING_CHECK", "GUIDED_PRACTICE", "APPLICATION", "MASTERY_CHECK"}:
+    if phase not in ACADEMIC_PHASES:
         return
     # A repeat/remediation response reuses the authoritative original question.
     if state.get("is_repeat_turn") or (state.get("active_phase") == phase and state.get("active_question")):
@@ -246,6 +343,8 @@ def populate_active_academic_state(state: Dict[str, Any], guidance: Dict[str, An
     expected = context.get("key_concept") or (objectives[0] if isinstance(objectives, list) and objectives else str(objectives))
     state["active_expected_concept"] = str(expected)[:1000]
     state["active_phase"] = phase
+    if phase == "NOTES_REVIEW":
+        state["active_expected_concept"] = f"A summary, in the learner's own words, of: {expected}"[:1000]
 
 
 def ensure_understanding_check_question(state: Dict[str, Any], context: Dict[str, Any]) -> None:
@@ -258,7 +357,11 @@ def ensure_understanding_check_question(state: Dict[str, Any], context: Dict[str
     practice_questions = context.get("practice_questions") or []
     authored_question = ""
     authored_answer = ""
-    for item in practice_questions:
+    asked = {str(q).strip().lower() for q in state.get("asked_questions") or []}
+    # Short lessons top up their worked examples with practice questions. Do not test the
+    # learner on one Ms Ade has just solved aloud when another is available.
+    fresh = [item for item in practice_questions if item not in (context.get("examples") or [])[:3]]
+    for item in fresh or practice_questions:
         if isinstance(item, dict):
             candidate = next((str(item.get(key) or "").strip() for key in ("q", "question", "prompt", "text") if item.get(key)), "")
             answer = next((str(item.get(key) or "").strip() for key in ("answer", "expected_answer", "correct_answer") if item.get(key)), "")
@@ -266,7 +369,10 @@ def ensure_understanding_check_question(state: Dict[str, Any], context: Dict[str
             candidate = str(item).strip()
             answer = ""
         if candidate:
-            authored_question = candidate if candidate.endswith("?") else f"{candidate}?"
+            candidate = candidate if candidate.endswith("?") else f"{candidate}?"
+            if candidate[:300].lower() in asked:
+                continue
+            authored_question = candidate
             authored_answer = answer
             break
 
@@ -274,6 +380,8 @@ def ensure_understanding_check_question(state: Dict[str, Any], context: Dict[str
     objective = str(objectives[0] if isinstance(objectives, list) and objectives else objectives).strip()
     topic = str(context.get("lesson_topic") or "this lesson").strip()
     question = authored_question or f"Using the example we just studied, can you show the first step for {objective or topic}?"
+    if not authored_question and question[:300].lower() in asked:
+        question = f"What is the most important thing you have learned about {topic} so far, and why does it matter?"
     expected = authored_answer or str(context.get("key_concept") or objective or topic)[:1000]
 
     state["active_question"] = question
@@ -301,8 +409,70 @@ class RealtimePedagogyEvent(BaseModel):
     delivery_token: Optional[str] = None
 
 
-ACADEMIC_PHASES = {"UNDERSTANDING_CHECK", "GUIDED_PRACTICE", "APPLICATION", "MASTERY_CHECK"}
+ACADEMIC_PHASES = {"UNDERSTANDING_CHECK", "GUIDED_PRACTICE", "APPLICATION", "MASTERY_CHECK",
+                   "EXTENDED_PRACTICE", "NOTES_REVIEW"}
 TEACHER_DELIVERY_PHASES = {"GREETING", "TEACHING", "WORKED_EXAMPLE_1", "WORKED_EXAMPLE_2", "WORKED_EXAMPLE_3", "LESSON_SUMMARY"}
+
+
+def _timing_context(child, session) -> Dict[str, int]:
+    return {"target_seconds": (child.lesson_minutes or 30) * 60,
+            "elapsed_seconds": int(session.active_seconds or 0) if session else 0}
+
+
+def _unused_practice_question(state: Dict[str, Any], context: Dict[str, Any]) -> str:
+    asked = {str(q).strip().lower().rstrip("?") for q in state.get("asked_questions") or []}
+    for item in context.get("practice_questions") or []:
+        if item in (context.get("examples") or [])[:3]:
+            continue
+        text = item if isinstance(item, str) else next(
+            (item[k] for k in ("q", "question", "prompt", "text") if item.get(k)), "") if isinstance(item, dict) else ""
+        text = str(text).strip()
+        if text and text[:300].lower().rstrip("?") not in asked:
+            return text
+    return ""
+
+
+def active_question_directive(state: Dict[str, Any], eval_result: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Keep the spoken question identical to the one the backend will mark.
+
+    Asking a fresh question while the old one stays active made correct answers fail
+    and sent learners round the same checkpoint again and again.
+    """
+    phase = state.get("current_phase")
+    question = state.get("active_question")
+    if phase not in ACADEMIC_PHASES or not question or state.get("active_phase") != phase:
+        return None
+    if eval_result:
+        return (
+            f"The learner's last answer was judged '{eval_result.get('result', 'unclear')}'. "
+            f"Hint to give: {eval_result.get('feedback_hint') or 'break the question into a smaller first step'}. "
+            "Say briefly what was good in their answer, give that hint in new words (do not repeat an explanation you "
+            f"have already given), then ask this same question again and stop: '{question}'."
+        )
+    return f"In a few words, invite the learner to answer this current question, then stop and wait: '{question}'."
+
+
+def new_question_directive(state: Dict[str, Any], context: Dict[str, Any]) -> str:
+    """Directive for a checkpoint that has no active question yet."""
+    phase = state.get("current_phase")
+    parts = []
+    if state.get("explain_question"):
+        parts.append(f"First explain clearly, step by step, the answer to the question they found hard: "
+                     f"'{state['explain_question']}'.")
+    if phase == "NOTES_REVIEW":
+        parts.append(
+            "Ask the learner to open and read the lesson notes on their screen (or the downloaded PDF) and take their time. "
+            "Then ask: 'When you have finished reading, can you tell me in your own words what today's lesson was about?' "
+            "Stop and wait."
+        )
+        return " ".join(parts)
+    if phase == "EXTENDED_PRACTICE":
+        seed = _unused_practice_question(state, context)
+        parts.append(f"Give the learner this next practice question: '{seed}'." if seed else
+                     "Give the learner one new practice question on this lesson, a little different or harder than before.")
+    if state.get("asked_questions"):
+        parts.append("Do not reuse any of these earlier questions: " + json.dumps(state["asked_questions"], ensure_ascii=True))
+    return " ".join(parts)
 
 
 def _lesson_context(lesson, active_day, child) -> Dict[str, Any]:
@@ -342,6 +512,7 @@ def _realtime_phase_directive(
     examples = context.get("examples") or []
     example_one = json.dumps(examples[0], ensure_ascii=True) if len(examples) > 0 else "the first curriculum example"
     example_two = json.dumps(examples[1], ensure_ascii=True) if len(examples) > 1 else "the second curriculum example"
+    remaining = _remaining_seconds(context)
     example_three = json.dumps(examples[2], ensure_ascii=True) if len(examples) > 2 else "the third curriculum example"
     common = (
         f"Authoritative phase: {phase}. Do not advance beyond this phase yourself. "
@@ -361,8 +532,15 @@ def _realtime_phase_directive(
         "actual lesson content from the interrupted point. Never produce a standalone acknowledgement such as "
         "'Okay, let's go' and stop. In the same response, teach the remaining content and end with the required "
         "phase content; ask a direct question only when the authoritative phase requires one. "
-        "Keep the spoken turn concise and natural. "
+        "Keep the spoken turn concise and natural. Never repeat an explanation, example or question you have "
+        "already given unless the learner asks you to. If you hear only background noise, do not comment on it; "
+        "carry on from where you stopped. "
     )
+    if remaining is not None:
+        common += (
+            f"The parent set this lesson to {context['target_seconds'] // 60} minutes and about {remaining // 60} "
+            "minutes are left, so pace yourself to match. If asked, tell the learner how long is left. "
+        )
     directives = {
         "GREETING": (
             f"Warmly welcome {context.get('student_name', 'the learner')} by name as their teacher, Ms Ade. "
@@ -412,11 +590,19 @@ def _realtime_phase_directive(
         evaluation = (
             " Backend evaluation result: "
             f"{eval_result.get('result', 'unclear')}. "
-            f"Feedback basis: {eval_result.get('feedback', '')}. "
+            f"Feedback basis: {eval_result.get('feedback_hint') or eval_result.get('reason', '')}. "
             "Follow this result; do not replace it with your own mastery decision."
         )
     if state.get("is_repeat_turn"):
         return common + "Repeat or rephrase the preserved active question/task without changing it."
+    held_question = active_question_directive(state, eval_result)
+    if held_question:
+        return common + held_question
+    if phase in ACADEMIC_PHASES:
+        return common + evaluation + " " + " ".join(filter(None, [
+            new_question_directive(state, context),
+            directives.get(phase, "") if phase not in {"EXTENDED_PRACTICE", "NOTES_REVIEW"} else "",
+        ]))
     return common + directives.get(phase, "Continue only within the current phase and ask one question at a time.") + evaluation
 
 
@@ -445,7 +631,7 @@ async def realtime_pedagogy_event(
     previous_phase = state.get("current_phase")
     previous_token_present = bool(state.get("pending_delivery_token"))
     response_phase = state.get("current_phase")
-    context = _lesson_context(lesson, active_day, child)
+    context = {**_lesson_context(lesson, active_day, child), **_timing_context(child, session)}
     eval_result = None
 
     if payload.event_type == "start_class":
@@ -489,6 +675,7 @@ async def realtime_pedagogy_event(
             eval_result=eval_result,
             context=context,
         )
+        ensure_understanding_check_question(state, context)
     elif payload.event_type == "assistant_response_completed":
         assistant_text = (payload.assistant_response or "").strip()
         if assistant_text:
@@ -643,15 +830,15 @@ async def tutor_chat_guidance(
         "bible_reference": active_day.bible_reference if active_day else "",
         "biblical_theme": active_day.biblical_theme if active_day else "",
         "bible_reflection": (active_day.biblical_application if active_day else None) or lesson.bible_reflection or "",
-        "character_connection": (active_day.character_reference if active_day else None) or lesson.character_connection or ""
+        "character_connection": (active_day.character_reference if active_day else None) or lesson.character_connection or "",
+        **_timing_context(child, session),
     }
 
     # Evaluate academic response quality if in an evaluative phase and input is not an acknowledgement or repeat request
     eval_result = None
     is_clarification = is_repeat_or_clarification(req.user_prompt)
-    if current_ped_state and current_ped_state.get("current_phase") in {
-        "UNDERSTANDING_CHECK", "GUIDED_PRACTICE", "APPLICATION", "MASTERY_CHECK"
-    } and not is_opening_turn and not is_acknowledgement(req.user_prompt) and not is_clarification:
+    if current_ped_state and current_ped_state.get("current_phase") in ACADEMIC_PHASES and req.event_type != "resume" and (
+        req.user_prompt or "").strip() and not is_opening_turn and not is_acknowledgement(req.user_prompt) and not is_clarification:
         last_tutor_msg = current_ped_state.get("active_question") or next(
             (m.get("text") for m in reversed(req.message_history or []) if m.get("sender") == "tutor"), None
         )
@@ -691,7 +878,10 @@ async def tutor_chat_guidance(
         user_prompt=req.user_prompt or "Continue the current lesson from the authoritative phase.",
         history=req.message_history,
         pedagogical_state=new_ped_state,
-        eval_result=eval_result
+        eval_result=eval_result,
+        question_directive=(active_question_directive(new_ped_state, eval_result)
+                            or new_question_directive(new_ped_state, context)
+                            if new_ped_state.get("current_phase") in ACADEMIC_PHASES else None),
     )
 
     populate_active_academic_state(new_ped_state, guidance, context)

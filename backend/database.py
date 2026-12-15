@@ -68,6 +68,14 @@ def ensure_db_schema():
             conn.execute(text("ALTER TABLE children ADD COLUMN user_id INTEGER"))
         if child_columns and "profile_image_name" not in child_columns:
             conn.execute(text("ALTER TABLE children ADD COLUMN profile_image_name VARCHAR"))
+        if child_columns and "lesson_minutes" not in child_columns:
+            conn.execute(text("ALTER TABLE children ADD COLUMN lesson_minutes INTEGER NOT NULL DEFAULT 30"))
+        if child_columns and "start_week" not in child_columns:
+            conn.execute(text("ALTER TABLE children ADD COLUMN start_week INTEGER"))
+        if columns and "active_seconds" not in columns:
+            conn.execute(text("ALTER TABLE lesson_sessions ADD COLUMN active_seconds INTEGER NOT NULL DEFAULT 0"))
+        if columns and "last_heartbeat_at" not in columns:
+            conn.execute(text("ALTER TABLE lesson_sessions ADD COLUMN last_heartbeat_at DATETIME"))
         if child_columns:
             conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_children_user_id ON children(user_id)"))
         for table, index_name in (("lesson_sessions", "uq_lesson_session_child_lesson_day"), ("student_progress", "uq_student_progress_child_lesson_day")):
